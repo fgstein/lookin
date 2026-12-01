@@ -181,3 +181,78 @@ def test_an_open_tab_follows_a_rule_applied_by_an_agent(workspace, tmp_path):
     with RequestScope(s):
         assert follow_workspace(s, fresh)
     assert s.state.experiments["exp"].decision_rule is None
+
+
+def _second_results(tmp_path):
+    """Another network on the same rows: its scores shifted toward class 0,
+    so its own biases differ from the first one's."""
+    results = pd.read_csv(tmp_path / "res_results.csv")
+    cols = [c for c in results.columns if c != "uuid"]
+    p = results[cols].to_numpy()
+    p[:, 0] *= 3.0
+    p /= p.sum(axis=1, keepdims=True)
+    results[cols] = p
+    results.to_csv(tmp_path / "other_results.csv", index=False)
+
+
+def test_one_method_fitted_to_several_experiments_and_compared_in_metrics(tmp_path):
+    _data(tmp_path, 6)
+    _second_results(tmp_path)
+    app = WebApp()
+    s = app.store.get("e" * 24, create=True)
+    with RequestScope(s):
+        render.boot(s, {})
+    sources = s.view("sources")
+    sources.set_dataset_path(str(tmp_path / "dataset.csv"))
+    assert sources.load_dataset_now(then_experiments=[("exp", str(tmp_path / "res_results.csv")),
+                                                      ("other", str(tmp_path / "other_results.csv"))])
+    view = s.view("decision")
+    _act(s, lambda: render.AppActions(s).on_tab(tab="decision"))
+    assert view.apply_to == {"other"}
+    _act(s, lambda: view.on_apply_to_all(value="all"))
+    _act(s, view.on_apply_many)
+    rules = {n: s.state.experiments[n].decision_rule for n in ("exp", "other")}
+    assert all(rules.values())
+    assert rules["exp"]["biases"] != rules["other"]["biases"]
+    assert rules["exp"]["method"]["objective"] == dr.OBJ_MACRO_F1
+    assert s.state.decision_method["objective"] == dr.OBJ_MACRO_F1
+    with RequestScope(s):
+        html = render.render_view(s, "decision")
+    assert "Same method, other experiments" in html and "failed to render" not in html
+
+    metrics = s.view("metrics")
+    _act(s, lambda: render.AppActions(s).on_tab(tab="metrics"))
+    _act(s, lambda: metrics.on_rule_mode(value="both"))
+    keys = list(metrics._render_inputs[0])
+    assert keys == ["exp", "exp · plain argmax", "other", "other · plain argmax"]
+    plain = metrics._render_inputs[0]["exp · plain argmax"]
+    ruled = metrics._render_inputs[0]["exp"]
+    assert plain.macro_f1 != ruled.macro_f1
+    with RequestScope(s):
+        html = render.render_view(s, "metrics")
+    assert "plain argmax" in html and "failed to render" not in html
+    _act(s, lambda: metrics.on_cell(experiment="exp · plain argmax", true="class_00", pred="class_00"))
+
+    # The Sources switch: a third experiment loaded afterwards gets its own.
+    _act(s, view.on_revert_many)
+    assert not s.state.experiments["exp"].decision_rule
+    _act(s, lambda: sources.on_auto_rule(value=True))
+    _idle(s)
+    for _ in range(500):
+        if not sources.auto_rule_busy:
+            break
+        time.sleep(0.02)
+    assert all(s.state.experiments[n].decision_rule for n in ("exp", "other"))
+    mount = sources.current_mount()
+    assert mount.decision_auto is True and mount.decision_method["objective"] == dr.OBJ_MACRO_F1
+    ok, _msg = sources.add_experiment_from_path(str(tmp_path / "other_results.csv"), "third")
+    assert ok and s.state.experiments["third"].decision_rule
+
+
+def test_method_round_trips_and_ignores_missing_classes():
+    method = dr.normalize_method({"objective": dr.OBJ_WEIGHTED_F1, "excluded": ["b", "zz"], "locked": ["a"],
+                                  "max_abs_bias": "2", "tune_on": "nonsense"})
+    assert method["tune_on"] == dr.POOL_VAL and method["max_abs_bias"] == 2.0
+    spec = dr.spec_for(method, ["a", "b", "c"])
+    assert spec.classes == ("a", "c") and spec.locked == ("a",)
+    assert "Weighted F1" in dr.describe_method(method) or "weighted" in dr.describe_method(method).lower()

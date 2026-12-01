@@ -339,3 +339,42 @@ def test_accuracy_keeps_its_interval_through_the_shared_accessor():
     row = slice_report("exp", merged, "label", build_spec(merged["site"])).rows[0]
     assert metric_value(row, METRIC_ACCURACY) == 0.5
     assert metric_interval(row, METRIC_ACCURACY) == (row.ci_low, row.ci_high)
+
+
+def test_a_slice_carries_every_score_metric_the_summary_table_has():
+    """AP, ROC-AUC, MCC... on a slice are the Metrics tab's own numbers on
+    that slice's rows."""
+    from lookin.core import slices as sl
+    from lookin.core.metrics import compute_metrics
+
+    rng = np.random.default_rng(1)
+    n = 400
+    y = rng.integers(0, 3, n)
+    logits = rng.normal(size=(n, 3))
+    logits[np.arange(n), y] += 1.0
+    p = np.exp(logits) / np.exp(logits).sum(axis=1, keepdims=True)
+    labels = ["a", "b", "c"]
+    df = pd.DataFrame(p, columns=["s0", "s1", "s2"])
+    df["label"] = [labels[i] for i in y]
+    df["predicted_label"] = [labels[i] for i in p.argmax(axis=1)]
+    df["predicted_score"] = p.max(axis=1)
+    df["correct"] = df["label"] == df["predicted_label"]
+    df["site"] = np.where(np.arange(n) % 4 == 0, "north", "south")
+    spec = build_spec(df["site"])
+    report = slice_report("exp", df, "label", spec, class_labels=labels, score_cols=["s0", "s1", "s2"],
+                          labels_for_cols=labels)
+    north = next(r for r in report.rows if r.value == "north")
+    expected = compute_metrics("x", df[df["site"] == "north"], "label", ["s0", "s1", "s2"], labels)
+    assert metric_value(north, sl.METRIC_MACRO_AP) == pytest.approx(expected.macro_avg_precision)
+    assert metric_value(north, sl.METRIC_MCC) == pytest.approx(expected.mcc)
+    pc = expected.per_class.set_index("label")
+    assert metric_value(north, sl.METRIC_AP, "b") == pytest.approx(pc.at["b", "average_precision"])
+    assert metric_value(north, sl.METRIC_SPECIFICITY, "b") == pytest.approx(pc.at["b", "specificity"])
+    assert metric_value(report.overall, sl.METRIC_MACRO_ROC_AUC) == pytest.approx(
+        compute_metrics("x", df, "label", ["s0", "s1", "s2"], labels).macro_roc_auc)
+    # Without the scores, the score metrics are simply undefined.
+    plain = slice_report("exp", df, "label", spec, class_labels=labels)
+    assert np.isnan(metric_value(plain.rows[0], sl.METRIC_MACRO_AP))
+    # Worst first on a loss means highest first.
+    ordered = sort_rows(report.rows, SORT_WORST, min_rows=0, metric=sl.METRIC_LOG_LOSS)
+    assert metric_value(ordered[0], sl.METRIC_LOG_LOSS) >= metric_value(ordered[-1], sl.METRIC_LOG_LOSS)

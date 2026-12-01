@@ -31,7 +31,7 @@ from lookin.core.report_builder import build_report, default_report_name
 from lookin.core.report_md import MarkdownReport
 from lookin.core.report_pptx import PptxReport
 from lookin.core.notes import has_content
-from lookin.core.chart_style import blues_color, color_for_experiment
+from lookin.core.chart_style import blues_color, color_for_experiment, lighter
 from lookin.web import html as h
 from lookin.web.views.base import RebuildView
 from lookin.web.views.carousel import CarouselDialog
@@ -59,6 +59,14 @@ REPORT_TARGETS = ((REPORT_TO_BROWSER, "This computer (download)"), (REPORT_TO_SE
 # The report writers, by the format a button asks for.
 REPORT_WRITERS = {"html": Report, "pptx": PptxReport, "md": MarkdownReport}
 CELL_SIZE = 34
+# How an experiment with a decision rule applied is read -- keys, compared
+# in code and kept in snapshots.
+RULES_APPLIED = "applied"
+RULES_PLAIN = "plain"
+RULES_BOTH = "both"
+RULE_MODES = ((RULES_APPLIED, "As applied"), (RULES_PLAIN, "Plain argmax"), (RULES_BOTH, "Both"))
+# What the plain-argmax series of an experiment with a rule is called.
+PLAIN_SUFFIX = " · plain argmax"
 # Confusion matrices are shown open up to this many; past it the section
 # starts folded, since it is a screenful per experiment.
 CONFUSION_OPEN_MAX = 2
@@ -102,6 +110,10 @@ class MetricsView(GroupActions, RebuildView):
         self._overview_cache: dict = {}
         self.metric = "f1"
         self.curve_target = MACRO_AVERAGE
+        # Decision rules: read as applied, with the scores as read, or both
+        # side by side (see _series).
+        self.rule_mode = RULES_APPLIED
+        self._series_map: dict = {}         # series key -> (experiment, raw)
         self.class_focus = ClassFocus(self.name, "focus", cf.FOCUS_CRITERIA, self._on_focus_change,
                                       what="the confusion grids and the per-class chart",
                                       support_criteria=(cf.FOCUS_WORST_F1,))
@@ -173,6 +185,11 @@ class MetricsView(GroupActions, RebuildView):
                 f'{h.button("Select none", act_attr=self.a("select_none"), small=True, kind="ghost", icon_name="x")}'
                 f'{h.button("Sort A-Z", act_attr=self.a("sort_az"), small=True, kind="ghost", icon_name="list")}'
                 f'{groups_switch(self.target, state)}</div>')
+        if self._has_rules():
+            head += (f'<div class="row-wrap"><span class="small muted">Decision rules</span>'
+                     f'{h.segmented(RULE_MODES, self.rule_mode, act_for=lambda k: self.a("rule_mode", value=k))}'
+                     f'{h.info_btn("decision-rule-many")}'
+                     f'<span class="small muted">{"Each experiment with a rule appears twice: its plain argmax in a lighter shade." if self.rule_mode == RULES_BOTH else ""}</span></div>')
         return f'<section class="card"><div class="card-b">{head}<div class="mx-list">{"".join(rows)}</div></div></section>'
 
     @staticmethod
@@ -265,6 +282,11 @@ class MetricsView(GroupActions, RebuildView):
     def on_sort_az(self, **_):
         self._apply_order(eg.sort_units(self.state.experiments, self.state.groups))
 
+    def on_rule_mode(self, value: str = "", **_):
+        if value in dict(RULE_MODES) and value != self.rule_mode:
+            self.rule_mode = value
+            self._redraw()
+
     def on_metric(self, value: str = "", **_):
         if value in METRIC_OPTIONS:
             self.metric = value
@@ -302,34 +324,89 @@ class MetricsView(GroupActions, RebuildView):
 
     # ---- computation ----
 
-    def _get_merged(self, merged_cache: dict, name: str):
-        if name not in merged_cache:
-            merged_cache[name] = self.state.merged(name)
-        return merged_cache[name]
+    # ---- series: an experiment, or its plain argmax beside its rule ----
 
-    def _get_metrics(self, name: str, merged_cache: dict):
-        if name not in self._metrics_cache:
+    def _has_rules(self) -> bool:
+        return any(getattr(e, "decision_rule", None) for e in self.state.experiments.values())
+
+    def _series(self, names: list) -> list:
+        """[(key, experiment, raw)] in display order. `raw`: read with the
+        scores as in the results CSV, whatever decision rule is applied.
+        An experiment with no rule is one series whatever the mode; one
+        with a rule is its rule's, its plain argmax's (keyed with
+        PLAIN_SUFFIX), or both, one after the other."""
+        out = []
+        mode = self.rule_mode if self._has_rules() else RULES_APPLIED
+        for name in names:
+            ruled = bool(getattr(self.state.experiments.get(name), "decision_rule", None))
+            if not ruled or mode == RULES_APPLIED:
+                out.append((name, name, False))
+            elif mode == RULES_PLAIN:
+                out.append((name + PLAIN_SUFFIX, name, True))
+            else:
+                out.append((name, name, False))
+                out.append((name + PLAIN_SUFFIX, name, True))
+        self._series_map = {key: (name, raw) for key, name, raw in out}
+        return out
+
+    def _source(self, key: str) -> tuple:
+        return self._series_map.get(key, (key, False))
+
+    def _color(self, key: str) -> str:
+        name, raw = self._source(key)
+        color = color_for_experiment(name, self.state.color_slots)
+        return lighter(color, 0.55) if raw else color
+
+    def _tag(self, key: str) -> str:
+        name, raw = self._source(key)
+        return "" if raw else rule_tag(self.state, name)
+
+    def _chart_labels(self, keys) -> dict | None:
+        """What a chart calls each series: its group's name when groups are
+        drawn, with the plain-argmax suffix where it is one."""
+        keys = list(keys)
+        names = [self._source(k)[0] for k in keys]
+        groups = self.state.chart_labels(names)
+        if groups is None and all(k == self._source(k)[0] for k in keys):
+            return None
+        out = {}
+        for key in keys:
+            name, raw = self._source(key)
+            base = groups.get(name, name) if groups else name
+            out[key] = base + PLAIN_SUFFIX if raw else base
+        return out
+
+    def _get_merged(self, merged_cache: dict, key: str):
+        if key not in merged_cache:
+            name, raw = self._source(key)
+            merged_cache[key] = self.state.raw_merged(name) if raw else self.state.merged(name)
+        return merged_cache[key]
+
+    def _get_metrics(self, key: str, merged_cache: dict):
+        if key not in self._metrics_cache:
             state = self.state
+            name, _raw = self._source(key)
             exp = state.experiments[name]
-            merged = self._get_merged(merged_cache, name)
-            _log(f"computing metrics for '{name}' ({len(merged):,} merged rows)...")
+            merged = self._get_merged(merged_cache, key)
+            _log(f"computing metrics for '{key}' ({len(merged):,} merged rows)...")
             t0 = time.monotonic()
-            self._metrics_cache[name] = compute_metrics(name, merged, state.dataset.columns.label_col,
-                                                        exp.score_cols, exp.class_labels)
-            _log(f"metrics for '{name}' done in {time.monotonic() - t0:.1f}s")
-        return self._metrics_cache[name]
+            self._metrics_cache[key] = compute_metrics(key, merged, state.dataset.columns.label_col,
+                                                       exp.score_cols, exp.class_labels)
+            _log(f"metrics for '{key}' done in {time.monotonic() - t0:.1f}s")
+        return self._metrics_cache[key]
 
-    def _get_curves(self, name: str, target: str, merged_cache: dict):
-        key = (name, target)
+    def _get_curves(self, series: str, target: str, merged_cache: dict):
+        key = (series, target)
         if key not in self._curves_cache:
             state = self.state
+            name, _raw = self._source(series)
             exp = state.experiments[name]
-            merged = self._get_merged(merged_cache, name)
+            merged = self._get_merged(merged_cache, series)
             _log(f"computing ROC/PR curves for '{name}' / target={target!r} ({len(merged):,} merged rows)...")
             t0 = time.monotonic()
             self._curves_cache[key] = compute_curves(merged, state.dataset.columns.label_col, exp.score_cols,
                                                      exp.class_labels, target)
-            _log(f"curves for '{name}' / {target!r} done in {time.monotonic() - t0:.1f}s")
+            _log(f"curves for '{series}' / {target!r} done in {time.monotonic() - t0:.1f}s")
         return self._curves_cache[key]
 
     def _clear_out(self, message: str = "") -> None:
@@ -356,13 +433,16 @@ class MetricsView(GroupActions, RebuildView):
         try:
             merged_cache: dict = {}
             metrics_by_name = {}
-            for i, name in enumerate(selected):
-                if name not in self._metrics_cache:
-                    self.set_progress(f"Computing metrics -- {name} ({i + 1}/{len(selected)})")
-                metrics_by_name[name] = self._get_metrics(name, merged_cache)
+            series = self._series(selected)
+            for i, (key, _name, _raw) in enumerate(series):
+                if key not in self._metrics_cache:
+                    self.set_progress(f"Computing metrics -- {key} ({i + 1}/{len(series)})")
+                metrics_by_name[key] = self._get_metrics(key, merged_cache)
             all_names = list(state.experiments.keys())
-            for name, m in metrics_by_name.items():
-                warnings[name] = warnings.get(name, []) + diagnostics_warnings(m.score_diagnostics)
+            for key, m in metrics_by_name.items():
+                name, raw = self._source(key)
+                if not raw:
+                    warnings[name] = warnings.get(name, []) + diagnostics_warnings(m.score_diagnostics)
             out = {"warnings": warnings, "message": ""}
             self.set_progress("Building the summary table...")
             out["summary"] = self._summary_html(metrics_by_name, all_names)
@@ -371,7 +451,7 @@ class MetricsView(GroupActions, RebuildView):
             self.set_progress("Drawing per-class metrics...")
             out["perclass"] = self._perclass_html(metrics_by_name, all_names)
             self.set_progress(f"Computing ROC / PR curves ({len(selected)} experiment(s))...")
-            out["curves"] = self._curves_html(selected, all_names, merged_cache)
+            out["curves"] = self._curves_html(list(metrics_by_name), all_names, merged_cache)
             self.set_progress("Drawing confusion matrices...")
             out["confusion"] = self._confusion_html(metrics_by_name, all_names)
             self.out = out
@@ -394,8 +474,8 @@ class MetricsView(GroupActions, RebuildView):
                       m.log_loss, m.brier_score, m.brier_reliability, m.brier_resolution, m.brier_uncertainty,
                       m.ece, m.mce]
             cells = "".join(f"<td class=num>{f'{v:.3f}' if v == v else '—'}</td>" for v in values)
-            rows.append(f'<tr><td><span class="row-nw">{h.dot(color_for_experiment(name, self.state.color_slots), size=10)}'
-                        f'{h.name(name)}{rule_tag(self.state, name)}</span></td><td class=num>{m.n_samples:,}</td>{cells}</tr>')
+            rows.append(f'<tr><td><span class="row-nw">{h.dot(self._color(name), size=10)}'
+                        f'{h.name(name)}{self._tag(name)}</span></td><td class=num>{m.n_samples:,}</td>{cells}</tr>')
         table = (f'<div class="tbl-wrap"><table class="tbl compact"><thead><tr>{head}</tr></thead>'
                  f'<tbody>{"".join(rows)}</tbody></table></div>')
         return h.section("Summary", table, manual="summary-table")
@@ -407,9 +487,9 @@ class MetricsView(GroupActions, RebuildView):
         n_all_classes = len(labels_union)
         if self._many_classes:
             labels_union = [l for l in self._focus if l in set(labels_union)]
-        colors = {name: color_for_experiment(name, self.state.color_slots) for name in metrics_by_name}
+        colors = {name: self._color(name) for name in metrics_by_name}
         fig, uneven_support = charts.per_class_bars(per_class_by_name, metric_key, labels_union, colors,
-                                                    names=self.state.chart_labels(per_class_by_name))
+                                                    names=self._chart_labels(per_class_by_name))
         notes = ["[n] under each class name is its support -- the number of ground-truth examples used to compute that class's metrics."]
         if self._many_classes:
             notes.insert(0, f"{len(labels_union)} of {n_all_classes:,} classes -- the ones picked under "
@@ -444,9 +524,9 @@ class MetricsView(GroupActions, RebuildView):
         if excluded:
             notes.append(f"Macro-average taken over the classes whose score column varies; "
                          f"excluded: {', '.join(excluded)}.")
-        colors = {name: color_for_experiment(name, self.state.color_slots) for name in drawable}
-        labels = self.state.chart_labels(drawable)
-        if labels:
+        colors = {name: self._color(name) for name in drawable}
+        labels = self._chart_labels(drawable)
+        if labels and self.state.chart_labels([self._source(k)[0] for k in drawable]):
             notes.append("AUC and AP are left out of the legend while experiment groups are shown: "
                          "one entry stands for several curves. The table above has each experiment's.")
         fig = charts.roc_pr_curves(drawable, target, colors, labels)
@@ -527,7 +607,7 @@ class MetricsView(GroupActions, RebuildView):
                     f' title="true = {h.e(tl)}&#10;predicted = any class not in this grid&#10;n = {count}"'
                     f'{act}{"" if count else " disabled"}><i>{count}</i></button>')
         grid_html = f'<div class="cm-grid" style="grid-template-columns:{cols_css}">{"".join(cells)}</div>'
-        color = color_for_experiment(name, self.state.color_slots)
+        color = self._color(name)
         pairs = cf.top_confused_pairs(cm)
         pairs_table = confused_pairs_table(
             pairs.head(PAIRS_SHOWN), len(pairs),
@@ -540,28 +620,38 @@ class MetricsView(GroupActions, RebuildView):
         hint = ("Click a cell or a pair to preview those images right here"
                 + (f" -- column headers leave out the shared prefix '{dropped_prefix}'" if dropped_prefix else ""))
         return (f'<section class="card cm-card" data-key="cm-{h.e(name)}"><div class="card-h">{h.dot(color, size=10)}'
-                f'<h2 class="ell">{h.name(name)}{rule_tag(self.state, name)}<span class="nowrap">— accuracy {m.accuracy:.3f}</span></h2></div><div class="card-b">'
+                f'<h2 class="ell">{h.name(name)}{self._tag(name)}<span class="nowrap">— accuracy {m.accuracy:.3f}</span></h2></div><div class="card-b">'
                 f'<div class="cm-scroll">{grid_html}</div>'
                 f'<div class="muted small"><i>{h.e(hint)}</i></div>'
                 f'<div class="row-wrap" style="align-items:flex-start;gap:16px">{"".join(extras)}</div></div></section>')
 
+    def _merged_of(self, series: str):
+        """The rows behind one series of the page (see _series), or None."""
+        name, raw = self._source(series)
+        if name not in self.state.experiments:
+            return None, name
+        return (self.state.raw_merged(name) if raw else self.state.merged(name)), name
+
     def on_cell(self, experiment: str = "", true="", pred="", **_):
         state = self.state
-        if experiment not in state.experiments:
+        merged, name = self._merged_of(experiment)
+        if merged is None:
             return
-        merged = state.merged(experiment)
+        experiment_name = experiment
+        experiment = name
         cols = state.dataset.columns
         true_label = self._label_value(merged[cols.label_col], true)
         pred_label = self._label_value(merged["predicted_label"], pred)
         subset = merged[(merged[cols.label_col] == true_label) & (merged["predicted_label"] == pred_label)]
-        self._open_confusion_carousel(experiment, subset, f"{true_label} -> {pred_label}",
-                                      gallery_nav=(experiment, true_label, pred_label))
+        self._open_confusion_carousel(experiment_name, subset, f"{true_label} -> {pred_label}",
+                                      gallery_nav=(experiment, true_label, pred_label)
+                                      if experiment_name == experiment else None)
 
     def on_other(self, experiment: str = "", true="", **_):
         state = self.state
-        if experiment not in state.experiments:
+        merged, _name = self._merged_of(experiment)
+        if merged is None:
             return
-        merged = state.merged(experiment)
         cols = state.dataset.columns
         true_label = self._label_value(merged[cols.label_col], true)
         subset = merged[(merged[cols.label_col] == true_label) & ~merged["predicted_label"].isin(self._focus)]
@@ -584,6 +674,10 @@ class MetricsView(GroupActions, RebuildView):
 
     def _open_confusion_carousel(self, experiment_name: str, subset, what: str, gallery_nav) -> None:
         state = self.state
+        # Most confident first: in an off-diagonal cell, the surest errors
+        # (a mislabel, or a real blind spot) are the ones worth a look.
+        subset = subset.sort_values("predicted_score", ascending=False, kind="stable")
+        what = f"{what}  ·  most confident first"
         cols = state.dataset.columns
         header = ""
         dialog = CarouselDialog(
@@ -845,6 +939,9 @@ class MetricsView(GroupActions, RebuildView):
         self.slice_panel.handle(op, args)
 
     def rename_experiment(self, old_name: str, new_name: str) -> None:
+        self._metrics_cache.pop(old_name + PLAIN_SUFFIX, None)
+        for key in [k for k in self._curves_cache if k[0] == old_name + PLAIN_SUFFIX]:
+            self._curves_cache.pop(key)
         if old_name in self._metrics_cache:
             metrics = self._metrics_cache.pop(old_name)
             metrics.name = new_name
@@ -870,6 +967,7 @@ class MetricsView(GroupActions, RebuildView):
             "selected": self._selected_names(),
             "order": list(self.state.experiments),
             "focus": self.class_focus.view_state(),
+            "rules": self.rule_mode,
         }
 
     def restore_view_state(self, state: dict) -> list:
@@ -889,6 +987,8 @@ class MetricsView(GroupActions, RebuildView):
         metric = state.get("metric")
         if metric in METRIC_OPTIONS:
             self.metric = metric
+        if state.get("rules") in dict(RULE_MODES):
+            self.rule_mode = state["rules"]
         target = state.get("curve_target")
         if isinstance(target, str) and target:
             dataset = self.state.dataset

@@ -809,14 +809,12 @@ def get_confidence(workspace_id: str, experiment: str) -> dict:
 
 # ---- slices ----------------------------------------------------------------
 
-SLICE_METRICS = (sl.METRIC_ACCURACY, sl.METRIC_MACRO_F1, sl.METRIC_MEAN_CONFIDENCE, sl.METRIC_RECALL,
-                 sl.METRIC_PRECISION, sl.METRIC_F1, sl.METRIC_FALSE_ALARM, sl.METRIC_MISS_RATE,
-                 sl.METRIC_SUPPORT, sl.METRIC_PREDICTED)
+SLICE_METRICS = (sl.METRIC_ACCURACY, sl.METRIC_MACRO_F1, sl.METRIC_MEAN_CONFIDENCE, *sl.SCORE_METRICS,
+                 *sl.PER_CLASS_METRICS)
 SLICE_BINNINGS = (sl.BINNING_AUTO, sl.BINNING_VALUES, sl.BINNING_QUANTILE)
 SLICE_SORTS = (sl.SORT_WORST, sl.SORT_VALUE, sl.SORT_SIZE)
 # The metrics that are about one class, and need it named.
-CLASS_SLICE_METRICS = (sl.METRIC_RECALL, sl.METRIC_PRECISION, sl.METRIC_F1, sl.METRIC_FALSE_ALARM,
-                       sl.METRIC_MISS_RATE, sl.METRIC_SUPPORT, sl.METRIC_PREDICTED)
+CLASS_SLICE_METRICS = sl.PER_CLASS_METRICS
 
 
 def compute_slices(state, column: str, names: list, binning: str = sl.BINNING_AUTO,
@@ -828,8 +826,12 @@ def compute_slices(state, column: str, names: list, binning: str = sl.BINNING_AU
         raise ValueError(f"No column {column!r} in the dataset.")
     spec = sl.build_spec(state.dataset.df[column], bins=max(2, min(int(bins), sl.MAX_BINS)), binning=binning)
     labels = [str(label) for label in state.dataset.labels()]
-    reports = {n: sl.slice_report(n, state.merged(n), state.dataset.columns.label_col, spec, class_labels=labels)
-               for n in names}
+    reports = {}
+    for n in names:
+        exp = state.experiments[n]
+        reports[n] = sl.slice_report(n, state.merged(n), state.dataset.columns.label_col, spec, class_labels=labels,
+                                     score_cols=list(exp.score_cols),
+                                     labels_for_cols=list(exp.class_labels[: len(exp.score_cols)]))
     return spec, reports
 
 

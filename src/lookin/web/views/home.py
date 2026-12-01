@@ -212,7 +212,7 @@ class HomeView(View):
             out = []
             for index, (column, items) in enumerate(bd.layout(board, self.workspaces)):
                 out.append((column["id"], column["name"], workspace_color(column["id"]),
-                            [w for w in items if self._matches(w)], len(items), True))
+                            self._newest_first([w for w in items if self._matches(w)]), len(items), True))
             return out
         buckets: dict = {}
         for w in self.workspaces:
@@ -226,8 +226,20 @@ class HomeView(View):
                 keys = ["All workspaces"]
             for k in keys:
                 buckets.setdefault(k, []).append(w)
-        return [(f"{self.group_by}:{k}", k, workspace_color(k), items, len(items), False)
+        return [(f"{self.group_by}:{k}", k, workspace_color(k), self._newest_first(items), len(items), False)
                 for k, items in sorted(buckets.items(), key=lambda kv: kv[0].lower())]
+
+    def _newest_first(self, items: list) -> list:
+        """Most recent on top, by the date the 'Opened' column shows (last
+        opened here, else last written)."""
+        def stamp(w) -> float:
+            text = str(self.index.last_opened(w.id) or w.updated_at or "")
+            try:
+                t = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return 0.0
+            return (t if t.tzinfo is not None else t.astimezone()).timestamp()
+        return sorted(items, key=stamp, reverse=True)
 
     def _workspaces_table(self) -> str:
         total = len(self.workspaces)

@@ -1082,3 +1082,132 @@ def biases_from_labels(labels: list, given: dict) -> tuple:
             raise ValueError(f"the bias of {label!r} is not finite")
         biases[names.index(str(label))] = value
     return biases, [l for l in names if l not in set(map(str, given))]
+
+
+# ---- a method: how to tune, applied to any experiment ----------------------------------
+# The same settings fitted again on each experiment's own rows -- not the same
+# biases, which belong to one network. Stored with the workspace
+# (Mount.decision_method) and in each record; its keys are a format: never
+# renamed.
+
+METHOD_KEYS = ("tune_on", "split_column", "split_value", "objective", "excluded", "locked", "max_abs_bias")
+
+
+def default_method() -> dict:
+    """Validation rows of the default split, macro F1, every class counted,
+    no class locked, no bound: what the tab starts from."""
+    return {"tune_on": POOL_VAL, "split_column": "", "split_value": DEFAULT_VAL_VALUE,
+            "objective": OBJ_MACRO_F1, "excluded": [], "locked": [], "max_abs_bias": None}
+
+
+def normalize_method(raw) -> dict:
+    """A method read from a file or a tool argument, every key present and
+    of the right type; unknown or malformed values fall back to the
+    default's. Never raises."""
+    method = default_method()
+    if not isinstance(raw, dict):
+        return method
+    if raw.get("tune_on") in POOL_KEYS:
+        method["tune_on"] = raw["tune_on"]
+    for key in ("split_column", "split_value"):
+        if isinstance(raw.get(key), str):
+            method[key] = raw[key].strip()
+    method["split_value"] = method["split_value"] or DEFAULT_VAL_VALUE
+    if raw.get("objective") in dict(OBJECTIVES):
+        method["objective"] = raw["objective"]
+    for key in ("excluded", "locked"):
+        if isinstance(raw.get(key), (list, tuple)):
+            method[key] = sorted({str(v) for v in raw[key]})
+    try:
+        bound = raw.get("max_abs_bias")
+        bound = None if bound in (None, "") else abs(float(bound))
+        method["max_abs_bias"] = bound if bound and np.isfinite(bound) else None
+    except (TypeError, ValueError):
+        method["max_abs_bias"] = None
+    return method
+
+
+def describe_method(method: dict) -> str:
+    """One line for the interface: 'Macro F1 on the rows where split is val'."""
+    method = normalize_method(method)
+    objective = dict(OBJECTIVES).get(method["objective"], method["objective"])
+    if method["tune_on"] == POOL_TEST:
+        rows = "the evaluated rows themselves"
+    else:
+        rows = f"the rows where '{method['split_column'] or DEFAULT_SPLIT_COLUMN}' is '{method['split_value']}'"
+    bits = [f"{objective}, tuned on {rows}"]
+    if method["excluded"]:
+        bits.append(f"{len(method['excluded'])} class(es) left out of the objective")
+    if method["locked"]:
+        bits.append(f"{len(method['locked'])} class(es) locked at 0")
+    if method["max_abs_bias"]:
+        bits.append(f"|bias| at most {method['max_abs_bias']:g}")
+    return "; ".join(bits)
+
+
+def spec_for(method: dict, labels: list) -> TuningSpec:
+    """The TuningSpec of `method` for one experiment's classes: the classes
+    it leaves out or locks are matched by label, and the ones this
+    experiment does not have are ignored."""
+    method = normalize_method(method)
+    names = [str(l) for l in labels]
+    classes = None
+    if method["objective"] in SUBSET_OBJECTIVES and method["excluded"]:
+        excluded = set(method["excluded"])
+        classes = tuple(l for l in names if l not in excluded)
+    locked = tuple(l for l in names if l in set(method["locked"]))
+    return TuningSpec(objective=method["objective"], classes=classes, locked=locked,
+                      max_abs_bias=method["max_abs_bias"])
+
+
+@dataclass
+class MethodFit:
+    record: dict
+    result: TuningResult
+    setup: "Setup"
+
+
+def fit_method(state, experiment_name: str, method: dict, progress=None) -> MethodFit:
+    """Fit `method` on one experiment's own tuning rows (from its scores as
+    read, whatever rule is applied) and build the record to apply. Raises
+    ValueError, in words for the user, when the rows cannot be used."""
+    method = normalize_method(method)
+    su = setup(state, experiment_name, method["tune_on"], method["split_column"], method["split_value"])
+    exp = state.experiments[experiment_name]
+    spec = spec_for(method, su.tuning_problem.labels)
+    result = fit_biases(su.tuning_problem, spec, progress=progress)
+    record = make_record(
+        exp.score_cols, su.tuning_problem.labels, result.biases, su.eval_problem.space, method["tune_on"],
+        split_column=su.pool.split_column if method["tune_on"] == POOL_VAL else "",
+        split_value=su.pool.split_value if method["tune_on"] == POOL_VAL else "",
+        n_rows=su.tuning_problem.n_rows, objective=method["objective"], classes=spec.classes,
+        locked=spec.locked, max_abs_bias=spec.max_abs_bias,
+        objective_before=result.objective_before, objective_after=result.objective_after)
+    record["method"] = method
+    return MethodFit(record, result, su)
+
+
+def apply_method(state, experiment_name: str, method: dict, progress=None) -> dict:
+    """fit_method, then make the workspace read the experiment that way
+    (AppState.apply_decision_rule). Returns the record applied."""
+    fit = fit_method(state, experiment_name, method, progress)
+    state.apply_decision_rule(experiment_name, fit.record)
+    return fit.record
+
+
+def auto_apply(state, experiment_name: str) -> Optional[str]:
+    """When the workspace says so (AppState.decision_auto), fit and apply
+    its method to an experiment just loaded with no rule of its own.
+    Returns None, or a warning saying why it is shown without one -- never
+    raises: a rule that cannot be fitted must not stop a load."""
+    if not getattr(state, "decision_auto", False):
+        return None
+    exp = state.experiments.get(experiment_name)
+    if exp is None or exp.decision_rule:
+        return None
+    try:
+        apply_method(state, experiment_name, getattr(state, "decision_method", None) or default_method())
+    except (ValueError, KeyError) as ex:
+        return (f"The workspace's decision rule could not be fitted to {experiment_name!r}, so it is shown with "
+                f"its scores as read: {ex}")
+    return None

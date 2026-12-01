@@ -196,4 +196,48 @@ PAGES = (
         see_also=("decision-rule", "pr-auc", "f1-max", "one-vs-rest"),
         keywords=("sweep", "bias curve", "argmax curve", "operating point"),
     ),
+
+    ManualPage(
+        id="decision-rule-many",
+        title="One method, every experiment",
+        summary=(
+            "A decision rule's biases belong to one network: they correct the priors that network learned. "
+            "What carries over to another experiment is the method -- which rows to tune on, what to "
+            "maximise, which classes count or stay at 0 -- fitted again on that experiment's own rows."
+        ),
+        shown_in="Decision Rule tab (\"Same method, other experiments\"), Sources tab (\"Decision rule on every experiment\"), Metrics tab (\"Decision rules\")",
+        blocks=(
+            Heading("What is shared and what is not"),
+            Para(
+                "The method is the settings at the top of the tab: the tuning rows (a validation split, or the "
+                "evaluated rows themselves), the objective, the classes left out of it, the classes locked at 0 "
+                "and the largest bias allowed. Fitting it to an experiment runs the same search as Compute, on "
+                "that experiment's scores: two networks with different priors get different biases. A class "
+                "named in the method that an experiment does not have is ignored for that experiment."
+            ),
+            Heading("The workspace's method"),
+            Para(
+                "A workspace keeps one method. \"Save as the workspace's method\" sets it, and so does fitting "
+                "it to ticked experiments. With \"Decision rule on every experiment\" ticked in the Sources tab, "
+                "it is fitted and applied to every experiment loaded with no rule of its own, and to each one "
+                "added later. Unticking it applies nothing more; the rules already applied stay until reverted."
+            ),
+            Heading("Comparing with and without"),
+            Para(
+                "The Metrics tab's \"Decision rules\" switch reads every experiment with its rule (as applied), "
+                "with its scores as they are (plain argmax), or both: then an experiment with a rule appears "
+                "twice, its plain-argmax row drawn in a lighter shade of its color, so every experiment and its "
+                "rule share one table and one chart."
+            ),
+            Callout(CALLOUT_WARNING, "Tuned on the evaluated rows", (
+                Para(
+                    "A method tuned on the evaluated rows makes every experiment's numbers optimistic, each by "
+                    "its own amount: comparing two such experiments compares how well each one overfits its "
+                    "biases as much as how good each one is. Tune on validation rows to compare."
+                ),
+            )),
+        ),
+        see_also=("decision-rule", "decision-rule-pools"),
+        keywords=("apply to all", "batch", "several experiments", "method", "on load", "with and without"),
+    ),
 )

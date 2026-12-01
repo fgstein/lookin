@@ -164,20 +164,36 @@ class DecisionRuleView(RebuildView):
         self._focus: list = []
         self._last_progress = 0.0
         self.built = False
+        # Experiments the same method is fitted to and applied on, each on
+        # its own rows; None until first shown (then every other one).
+        self.apply_to: Optional[set] = None
+        self.many_report: list = []     # [(experiment, outcome text, kind)] of the last run
+        self._method_adopted = False
 
     # ---- lifecycle -----------------------------------------------------
 
     def _sync(self) -> None:
+        if not self._method_adopted and self.state.decision_method:
+            self._adopt_method(self.state.decision_method)
+        self._method_adopted = True
         names = list(self.state.experiments)
         if self.experiment not in names:
             self._select_experiment(names[0] if names else None)
+        if self.apply_to is None:
+            self.apply_to = {n for n in names if n != self.experiment}
+        else:
+            self.apply_to &= set(names)
         if not self.split_column and self.state.dataset is not None:
             row_filter = self.state.dataset.row_filter
             self.split_column = (row_filter[0] if row_filter and row_filter[0] else dr.DEFAULT_SPLIT_COLUMN)
 
     def _select_experiment(self, name: Optional[str]) -> None:
         self.experiment = name
-        self.excluded, self.locked = set(), set()
+        exp = self.state.experiments.get(name) if name else None
+        labels = {str(l) for l in exp.class_labels[: len(exp.score_cols)]} if exp is not None else set()
+        method = dr.normalize_method(self.state.decision_method or {})
+        self.excluded = set(method["excluded"]) & labels
+        self.locked = set(method["locked"]) & labels
         self.fit = None
         self.sweep_class = None
         exp = self.state.experiments.get(name) if name else None
@@ -558,6 +574,125 @@ class DecisionRuleView(RebuildView):
         if self.ctx is not None:
             self.rebuild(lambda: setattr(self.out, "sweep", self._sweep_html(self.ctx)), clear_stale=False)
 
+    # ---- the method, on several experiments ----------------------------------
+
+    def _method(self) -> dict:
+        bound = None
+        if self.bound_text.strip():
+            try:
+                bound = abs(float(self.bound_text))
+            except ValueError:
+                bound = None
+        return dr.normalize_method({
+            "tune_on": self.pool, "split_column": self.split_column, "split_value": self.split_value,
+            "objective": self.objective, "excluded": sorted(self.excluded), "locked": sorted(self.locked),
+            "max_abs_bias": bound})
+
+    def _adopt_method(self, method: dict) -> None:
+        method = dr.normalize_method(method)
+        self.pool = method["tune_on"]
+        if method["split_column"]:
+            self.split_column = method["split_column"]
+        self.split_value = method["split_value"]
+        self.objective = method["objective"]
+        self.bound_text = "" if method["max_abs_bias"] is None else f"{method['max_abs_bias']:g}"
+
+    def on_apply_to(self, name="", value=False, **_):
+        if name in self.state.experiments:
+            self.apply_to = set(self.apply_to or ()) | {name} if value else set(self.apply_to or ()) - {name}
+
+    def on_apply_to_all(self, value="all", **_):
+        self.apply_to = set(self.state.experiments) if value == "all" else set()
+
+    def on_save_method(self, **_):
+        self.state.decision_method = self._method()
+        self.s.toast("Saved as the workspace's decision-rule method: the Sources tab's switch fits this one.", "ok")
+        self.s.mark("chrome")
+
+    def on_apply_many(self, **_):
+        names = [n for n in self.state.experiments if n in (self.apply_to or set())]
+        if not names or self.running:
+            return
+        method = self._method()
+        if method["tune_on"] == dr.POOL_TEST:
+            self.s.open_dialog(ConfirmDialog(
+                "Apply rules tuned on the evaluated rows?",
+                f"Each of the {len(names)} experiment(s) gets biases fitted on the rows every tab evaluates it on: "
+                f"every metric of theirs is then optimistic, and each carries a red badge saying so.",
+                lambda: self.rebuild(lambda: self._apply_many(names, method), clear_stale=False),
+                yes_label="Apply anyway", danger=True, width=520))
+            return
+        self.rebuild(lambda: self._apply_many(names, method), clear_stale=False)
+
+    def _apply_many(self, names: list, method: dict) -> None:
+        """Fit `method` on each experiment's own tuning rows and apply it --
+        the same settings, biases of each one's own."""
+        report = []
+        for i, name in enumerate(names):
+            if name not in self.state.experiments:
+                continue
+            self.set_progress(f"Fitting the method to {name} ({i + 1} of {len(names)})...")
+            try:
+                record = dr.apply_method(self.state, name, method)
+            except (ValueError, KeyError) as ex:
+                report.append((name, f"not applied: {ex}", "error"))
+                continue
+            gain = _delta(record.get("objective_after"), record.get("objective_before"))
+            report.append((name, f"{_objective_label(method['objective'])} on its tuning rows "
+                                 f"{_fmt(record.get('objective_before'))} -> {_fmt(record.get('objective_after'))} "
+                                 f"({gain})", "ok"))
+            _log(f"decision rule: method applied to '{name}'")
+        self.state.decision_method = method
+        self.many_report = report
+        self.set_progress("")
+        n_ok = sum(1 for r in report if r[2] == "ok")
+        self.s.toast(f"Decision rule fitted and applied to {n_ok} of {len(names)} experiment(s).",
+                     "ok" if n_ok == len(names) else "warn")
+        self.s.notify_change()
+
+    def on_revert_many(self, **_):
+        names = [n for n in self.state.experiments if n in (self.apply_to or set())]
+        reverted = [n for n in names if self.state.revert_decision_rule(n)]
+        if reverted:
+            self.many_report = [(n, "reverted: read with its scores as they are", "ok") for n in reverted]
+            self.s.toast(f"{len(reverted)} experiment(s) read with their scores as they are again.", "ok")
+            self.s.notify_change()
+
+    def _many_html(self) -> str:
+        state = self.state
+        names = list(state.experiments)
+        ticked = self.apply_to or set()
+        report = {n: (text, kind) for n, text, kind in self.many_report}
+        rows = []
+        for name in names:
+            outcome = ""
+            if name in report:
+                text, kind = report[name]
+                outcome = f'<span class="small {"c-err" if kind == "error" else "muted"}">{h.e(text)}</span>'
+            rows.append(f'<div class="row-nw">{h.checkbox(name, name in ticked, change=self.c("apply_to", name=name), ellipsis=True)}'
+                        f'{rule_tag(state, name)}{outcome}</div>')
+        n = len([x for x in names if x in ticked])
+        method = self._method()
+        actions = (h.button("All", act_attr=self.a("apply_to_all", value="all"), small=True, kind="ghost")
+                   + h.button("None", act_attr=self.a("apply_to_all", value="none"), small=True, kind="ghost"))
+        buttons = (h.button(f"Fit and apply to {n} experiment(s)", act_attr=self.a("apply_many"), kind="primary",
+                            icon_name="check", disabled=not n or self.running,
+                            title="Each ticked experiment gets biases of its own, fitted with the settings above "
+                                  "on its own tuning rows")
+                   + h.button("Revert them", act_attr=self.a("revert_many"), icon_name="x", disabled=not n,
+                              title="The ticked experiments are read with their scores as they are again")
+                   + h.button("Save as the workspace's method", act_attr=self.a("save_method"), kind="ghost",
+                              title="The method the Sources tab's 'Decision rule on every experiment' fits"))
+        saved = dr.normalize_method(state.decision_method or {})
+        same = saved == method
+        note = (f'<div class="muted small"><i>Method: {h.e(dr.describe_method(method))}.'
+                f'{"" if same else " The workspace saves another one: " + h.e(dr.describe_method(saved)) + "."}'
+                f'</i></div>')
+        body = (f'<div class="row-wrap">{actions}</div><div class="stack" style="gap:2px">{"".join(rows)}</div>'
+                f'<div class="row-wrap">{buttons}</div>{note}')
+        return h.section("Same method, other experiments", body, manual="decision-rule-many",
+                         sub="The settings above, fitted again on each one's own rows -- not the same biases.")
+
     # ---- applying ------------------------------------------------------------
 
     def _record(self) -> dict:
@@ -637,6 +772,7 @@ class DecisionRuleView(RebuildView):
         if ctx.eval_problem is not None:
             parts.append(self._tuning_html(ctx))
             parts.append(self._summary_html(ctx))
+            parts.append(self._many_html())
         if self.out.bars:
             right = h.select([(m, m) for m in METRIC_OPTIONS], self.metric, change=self.c("metric"),
                              label="Per-class metric")

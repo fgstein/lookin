@@ -36,14 +36,45 @@ SLICE_METRICS = (
     (METRIC_ACCURACY, "Accuracy"),
     (METRIC_MACRO_F1, "Macro F1"),
     (METRIC_MEAN_CONFIDENCE, "Mean confidence"),
+    (sl.METRIC_BALANCED_ACCURACY, "Balanced accuracy"),
+    (sl.METRIC_WEIGHTED_F1, "Weighted F1"),
+    (sl.METRIC_MCC, "MCC"),
+    (sl.METRIC_KAPPA, "Cohen's kappa"),
+    (sl.METRIC_MACRO_ROC_AUC, "Macro ROC-AUC"),
+    (sl.METRIC_WEIGHTED_ROC_AUC, "Weighted ROC-AUC"),
+    (sl.METRIC_MACRO_AP, "Macro AP"),
+    (sl.METRIC_WEIGHTED_AP, "Weighted AP"),
+    (sl.METRIC_MACRO_F1_MAX, "Macro F1-max"),
+    (sl.METRIC_LOG_LOSS, "Log loss"),
+    (sl.METRIC_BRIER, "Brier score"),
+    (sl.METRIC_ECE, "ECE"),
     (sl.METRIC_RECALL, "Recall (one class)"),
     (sl.METRIC_PRECISION, "Precision (one class)"),
     (sl.METRIC_F1, "F1 (one class)"),
+    (sl.METRIC_SPECIFICITY, "Specificity (one class)"),
     (sl.METRIC_FALSE_ALARM, "False alarm rate (one class)"),
     (sl.METRIC_MISS_RATE, "Miss rate (one class)"),
+    (sl.METRIC_AP, "AP (one class)"),
+    (sl.METRIC_ROC_AUC, "ROC-AUC (one class)"),
+    (sl.METRIC_F1_MAX, "F1-max (one class)"),
     (sl.METRIC_SUPPORT, "Support (one class)"),
     (sl.METRIC_PREDICTED, "Predicted as (one class)"),
 )
+
+# The manual page of each metric that has its own, else the breakdown's.
+SLICE_MANUAL_PAGES = {
+    sl.METRIC_BALANCED_ACCURACY: "balanced-accuracy",
+    sl.METRIC_MCC: "mcc",
+    sl.METRIC_KAPPA: "cohen-kappa",
+    sl.METRIC_MACRO_ROC_AUC: "roc-auc",
+    sl.METRIC_WEIGHTED_ROC_AUC: "roc-auc",
+    sl.METRIC_MACRO_AP: "pr-auc",
+    sl.METRIC_WEIGHTED_AP: "pr-auc",
+    sl.METRIC_MACRO_F1_MAX: "f1-max",
+    sl.METRIC_AP: "pr-auc",
+    sl.METRIC_ROC_AUC: "roc-auc",
+    sl.METRIC_F1_MAX: "f1-max",
+}
 
 METRIC_LABELS = dict(SLICE_METRICS)
 
@@ -134,6 +165,8 @@ class SlicePanel:
         return f"{label.replace(' (one class)', '')} — {class_label}" if class_label else label
 
     def manual_page(self) -> str:
+        if self.metric in SLICE_MANUAL_PAGES:
+            return SLICE_MANUAL_PAGES[self.metric]
         return "slice-metrics" if self.metric in sl.PER_CLASS_METRICS else "slice-breakdown"
 
     @staticmethod
@@ -157,10 +190,12 @@ class SlicePanel:
         if key not in self._report_cache:
             state = self.s.state
             merged = state.merged(name)
+            exp = state.experiments[name]
             _log(f"slicing '{name}' by '{column}' ({len(merged):,} merged rows)...")
             self._report_cache[key] = sl.slice_report(
                 name, merged, state.dataset.columns.label_col, spec,
-                class_labels=[str(l) for l in state.dataset.labels()])
+                class_labels=[str(l) for l in state.dataset.labels()],
+                score_cols=list(exp.score_cols), labels_for_cols=list(exp.class_labels[: len(exp.score_cols)]))
         return self._report_cache[key]
 
     def _render(self) -> None:
@@ -357,6 +392,7 @@ class SlicePanel:
         cols = state.dataset.columns
         names = sl.assign(merged[spec.column], spec)
         subset = merged[(names == value) & (~merged["correct"].to_numpy().astype(bool))]
+        subset = subset.sort_values("predicted_score", ascending=False, kind="stable")
         self.s.open_dialog(CarouselDialog(
             self.s, f"{column} = {value}  ·  {experiment_name}  ·  {len(subset):,} error(s)",
             state.dataset, len(subset), lambda start, end: subset.iloc[start:end].to_dict("records"),

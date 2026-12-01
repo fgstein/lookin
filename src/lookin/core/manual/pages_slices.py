@@ -96,6 +96,24 @@ PAGES = (
                 "For the false alarm rate and the miss rate, a *high* value is the bad news. The panel "
                 "knows this, so \"worst first\" still puts the problems at the top."
             ),
+            Heading("Every metric of the Summary table, per slice"),
+            Para(
+                "Balanced accuracy, weighted F1, MCC, Cohen's kappa, macro and weighted ROC-AUC and AP, "
+                "macro F1-max, log loss, Brier score and ECE are offered too, and per class: specificity, "
+                "AP, ROC-AUC and F1-max. They are the Summary table's own computation run again on each "
+                "slice's rows, so a slice's AP means exactly what the table's AP means -- on fewer rows. "
+                "They have no interval drawn: none of them is a proportion of a count. For the log loss, "
+                "the Brier score and the ECE a high value is the bad news, and \"worst first\" ranks them "
+                "that way."
+            ),
+            Callout(CALLOUT_WARNING, "Ranking metrics on a small slice", (
+                Para(
+                    "A class's AP or ROC-AUC on a slice needs at least one crop of that class in it, and "
+                    "with three of them it is nearly any number. Read them beside the slice's support, "
+                    "and use the Uncertainty section of the Metrics tab to see how far such a value moves "
+                    "under resampling."
+                ),
+            )),
             Callout(CALLOUT_EXAMPLE, "Why the per-class view is the one that finds things", (
                 Para(
                     "A defect class holding 5% of the rows triples its false alarm rate on one sensor. "

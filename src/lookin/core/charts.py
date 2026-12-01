@@ -527,7 +527,10 @@ def slice_chart(ordered_values: list, reports: dict, metric: str, metric_label: 
         if overall == overall:
             ax_metric.axhline(overall, color=color, linestyle="--", linewidth=1, alpha=0.6)
     ax_metric.set_ylabel(metric_label)
-    if metric not in sl.COUNT_METRICS and metric != sl.METRIC_MEAN_CONFIDENCE:
+    if metric in sl.SIGNED_METRICS:
+        ax_metric.set_ylim(-1.05, 1.05)
+    elif metric not in sl.COUNT_METRICS and metric not in sl.UNBOUNDED_METRICS \
+            and metric != sl.METRIC_MEAN_CONFIDENCE:
         ax_metric.set_ylim(0, 1.05)
     ax_counts.set_xticks(x)
     ax_counts.set_xticklabels(values, rotation=45, ha="right", fontsize=8)
