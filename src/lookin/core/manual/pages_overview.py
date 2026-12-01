@@ -243,8 +243,27 @@ PAGES = (
             "not say. It is written like a message -- formatted as you type, no markup to learn -- "
             "kept with the workspace, and put first in every report exported from it."
         ),
-        shown_in="Notes tab",
+        shown_in="Notes tab, Home page (Notes window)",
         blocks=(
+            Heading("Every note of the library, from the Home page"),
+            Para(
+                "The Home page's *Notes* panel lists the notes written last; *All notes* opens a window with "
+                "every one of them, read and edited without opening any workspace: each workspace's notes, "
+                "and *library pages* -- notes that belong to no workspace, for what is common to all of them "
+                "(conventions, a glossary, a running log of decisions). Library pages are kept in the "
+                "library's wiki folder, so everyone using the library sees the same ones."
+            ),
+            Heading("Pointing at another note"),
+            Bullets((
+                "[[ws:lkw-dv6692]] (a workspace's id, or its name) or [[page:conventions]] (a page's id) is a link: "
+                "read in the Notes window, it opens that note.",
+                "The same with a ! in front, alone on its line -- ![[ws:lkw-dv6692]] -- shows that note in place, "
+                "framed under its title, as it is now: a page that gathers the conclusions of five workspaces "
+                "stays up to date as their notes change.",
+                "Under each note, the window lists the notes that point at it.",
+                "An id survives a rename and a name does not: the window shows each note's own reference, "
+                "ready to copy.",
+            )),
             Heading("What a new note starts with"),
             Para(
                 "The workspace's name as its title, then a *Performance summary*: for each experiment its "

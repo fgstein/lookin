@@ -97,6 +97,8 @@ def load_workspace_state(workspace: lib.Workspace, only=None) -> LoadedWorkspace
     # The groups as the workspace holds them; a member that is not loaded
     # below is simply not drawn.
     state.groups = experiment_groups.from_mount(mount)
+    state.decision_method = dict(getattr(mount, "decision_method", None) or {})
+    state.decision_auto = bool(getattr(mount, "decision_auto", False))
     for experiment in mount.experiments:
         if only is not None and experiment.name not in only:
             continue
@@ -113,6 +115,8 @@ def load_workspace_state(workspace: lib.Workspace, only=None) -> LoadedWorkspace
             continue
         state.set_experiment_color(experiment.name, experiment.color)
         problem = decision_rule.restore(state, experiment.name, experiment.decision_rule)
+        if not experiment.decision_rule:
+            problem = decision_rule.auto_apply(state, experiment.name)
         if problem:
             loaded.warnings.append(problem)
         overlap = state.uuid_overlap(experiment.name)

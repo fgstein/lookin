@@ -709,6 +709,13 @@ def _follow_decision_rules(session, previous, fresh) -> bool:
     before = {e.name: e.decision_rule for e in previous.mount.experiments}
     state = session.state
     changed = False
+    # The workspace's method and its switch, set by an agent: followed when
+    # the manifest's own changed.
+    for key in ("decision_method", "decision_auto"):
+        old, new = getattr(previous.mount, key), getattr(fresh.mount, key)
+        if old != new:
+            setattr(state, key, dict(new) if isinstance(new, dict) else bool(new))
+            changed = True
     for e in fresh.mount.experiments:
         if e.name not in state.experiments or before.get(e.name, "") == e.decision_rule:
             continue

@@ -20,6 +20,7 @@ import traceback
 import numpy as np
 
 from lookin.core import class_focus as cf
+from lookin.core import confidence_ranking as cr
 from lookin.core.chart_style import subplots
 from lookin.core.confidence import MARGIN_COL, NORMALIZED_ENTROPY_COL, compute_confidence, confident_and_wrong
 from lookin.core.chart_style import ACCENT, GRID_NONE, style_axes
@@ -50,6 +51,13 @@ SCATTER_MAX_POINTS_DEFAULT = 3000
 SCATTER_SEED = 0
 CHART_MAX_WIDTH = 1000
 CHART_PX_PER_INCH = 90
+# The ranked list: rows shown in the table (the carousel and the export
+# take every matching row).
+RANK_SHOWN_DEFAULT = 25
+RANK_SHOWN_MAX = 500
+RANK_OUTCOMES = ((cr.OUTCOME_ALL, "All"), (cr.OUTCOME_CORRECT, "Correct only"), (cr.OUTCOME_WRONG, "Errors only"))
+RANK_ORDERS = (("desc", "Highest first"), ("asc", "Lowest first"))
+ANY = ""
 
 
 def _chart_box(fig) -> dict:
@@ -128,6 +136,14 @@ class ConfidenceView(RebuildView):
         self.scatter_html = ""
         self.wrong_html = ""
         self._pending: set = set()
+        # "Ranked by score": the rows of one true / predicted class, ranked
+        # on their confidence or on one class's score.
+        self.rk_true = ANY
+        self.rk_pred = ANY
+        self.rk_outcome = cr.OUTCOME_ALL
+        self.rk_score_of = ANY          # ANY: the predicted class's score (the confidence)
+        self.rk_order = "desc"
+        self.rk_shown = str(RANK_SHOWN_DEFAULT)
 
     # ---- lifecycle ---------------------------------------------------
 
@@ -609,6 +625,7 @@ class ConfidenceView(RebuildView):
             body.append(self.class_focus.render())
             body.append(self.perclass_html)
             body.append(f'<div class="grid2 conf-pair">{self._scatter_section()}{self._wrong_section()}</div>')
+            body.append(self._ranking_section())
         return f'<div class="stack conf">{"".join(head)}{"".join(p for p in body if p)}</div>'
 
     # ---- actions -----------------------------------------------------
@@ -653,6 +670,121 @@ class ConfidenceView(RebuildView):
     def _cw_redraw(self) -> None:
         if self.experiment in self._confidence_cache and self.state.dataset is not None:
             self._redraw(PART_WRONG)
+
+    # ---- ranked by score ----------------------------------------------
+
+    def _ranked(self):
+        """(rows, error) for the ranking as set -- computed on demand: one
+        filter and one sort of the cached merged frame."""
+        if self.state.dataset is None or self.experiment not in self.state.experiments:
+            return None, ""
+        try:
+            return cr.rank_rows(self.state, self.experiment, self.rk_true or None, self.rk_pred or None,
+                                self.rk_outcome, score_of=self.rk_score_of or None,
+                                ascending=self.rk_order == "asc"), ""
+        except ValueError as ex:
+            return None, str(ex)
+
+    def _ranking_section(self) -> str:
+        labels = [str(l) for l in self.class_labels]
+        any_class = [(ANY, "Any class")] + [(l, l) for l in labels]
+        controls = (
+            f'<div class="row-wrap">'
+            f'{h.select(any_class, self.rk_true, change=self.c("rk", field="true"), label="True class")}'
+            f'{h.select(any_class, self.rk_pred, change=self.c("rk", field="pred"), label="Predicted as")}'
+            f'{h.select(list(RANK_OUTCOMES), self.rk_outcome, change=self.c("rk", field="outcome"), label="Rows")}'
+            f'{h.select([(ANY, "Its confidence")] + [(l, f"Score of {l}") for l in labels], self.rk_score_of, change=self.c("rk", field="score_of"), label="Rank by", title="The predicted class score (the confidence), or one class own score whatever the crop was predicted as")}'
+            f'{h.select(list(RANK_ORDERS), self.rk_order, change=self.c("rk", field="order"), label="Order")}'
+            f'{h.text_input(self.rk_shown, label="Show", width="64px", change=self.c("rk", field="shown"))}'
+            f'</div>')
+        rows, error = self._ranked()
+        if error:
+            return h.section("Ranked by score", controls + h.banner(error, "error"), manual="confidence-ranking")
+        if rows is None:
+            return ""
+        cols = self.state.dataset.columns
+        try:
+            shown = max(1, min(RANK_SHOWN_MAX, int(str(self.rk_shown).strip())))
+        except ValueError:
+            shown = RANK_SHOWN_DEFAULT
+        what = "confidence" if not self.rk_score_of else f"score of {self.rk_score_of}"
+        actions = (h.button(f"View the {len(rows):,} in order", act_attr=self.a("rk_view"), icon_name="image",
+                            small=True, disabled=rows.empty,
+                            title="Every matching crop in the carousel, in this order")
+                   + h.button("Export CSV", act_attr=self.a("rk_export"), icon_name="download", small=True,
+                              disabled=rows.empty,
+                              title="Every matching row, ranked: uuid, crop, labels, confidence, the ranked "
+                                    "score, metadata and every class's score"))
+        body_rows = []
+        for _, r in rows.head(shown).iterrows():
+            uuid = str(r[cols.uuid_col]) if cols.uuid_col else ""
+            ok = bool(r["correct"])
+            confidence = f'<td class="num">{_fmt(r["predicted_score"])}</td>' if self.rk_score_of else ""
+            body_rows.append(
+                f'<tr><td class="num">{int(r[cr.RANK_POSITION_COL])}</td>'
+                f'<td class="mono small">{h.e(uuid)}</td><td>{h.e(str(r[cols.label_col]))}</td>'
+                f'<td class="{"" if ok else "c-err"}">{h.e(str(r["predicted_label"]))}</td>'
+                f'<td class="num">{_fmt(r[cr.RANK_COL])}</td>'
+                f'{confidence}'
+                f'<td>{h.button(icon_name="image", small=True, kind="ghost", act_attr=self.a("rk_view", start=int(r[cr.RANK_POSITION_COL]) - 1), title="Open the carousel at this crop")}</td></tr>')
+        table = ('<div class="tbl-wrap"><table class="tbl compact"><thead><tr><th class="num">#</th><th>uuid</th>'
+                 f'<th>True</th><th>Predicted</th><th class="num">{h.e(what.capitalize())}</th>'
+                 f'{"<th class=num>Confidence</th>" if self.rk_score_of else ""}<th></th></tr></thead>'
+                 f'<tbody>{"".join(body_rows)}</tbody></table></div>')
+        summary = (f'<div class="row-wrap"><span class="small muted">{len(rows):,} matching crop(s), '
+                   f'{min(shown, len(rows)):,} shown</span>{actions}</div>')
+        return h.section("Ranked by score", controls + summary + (table if len(rows) else h.empty("No crop matches.")),
+                         manual="confidence-ranking",
+                         sub="One true or predicted class, ranked on its confidence or on one class's score.")
+
+    def on_rk(self, field: str = "", value="", **_):
+        value = str(value)
+        labels = {str(l) for l in self.class_labels}
+        if field in ("true", "pred", "score_of") and (value == ANY or value in labels):
+            setattr(self, {"true": "rk_true", "pred": "rk_pred", "score_of": "rk_score_of"}[field], value)
+        elif field == "outcome" and value in dict(RANK_OUTCOMES):
+            self.rk_outcome = value
+        elif field == "order" and value in dict(RANK_ORDERS):
+            self.rk_order = value
+        elif field == "shown":
+            self.rk_shown = value
+
+    def on_rk_view(self, start=0, **_):
+        rows, _error = self._ranked()
+        if rows is None or rows.empty:
+            return
+        from lookin.web.views.carousel import CarouselDialog
+        state = self.state
+        cols = state.dataset.columns
+        title = (f"{self.experiment}  ·  true {self.rk_true or 'any'}  ·  predicted {self.rk_pred or 'any'}  ·  "
+                 f"ranked by {'confidence' if not self.rk_score_of else 'score of ' + self.rk_score_of}  ·  "
+                 f"{len(rows):,} image(s)")
+        try:
+            first = max(0, min(len(rows) - 1, int(start)))
+        except (TypeError, ValueError):
+            first = 0
+        if first:
+            # The grid starts at the crop clicked, the rest in order after it.
+            rows = rows.iloc[first:]
+            title += f"  ·  from #{first + 1}"
+        self.s.open_dialog(CarouselDialog(
+            self.s, title, state.dataset, len(rows), lambda a, b: rows.iloc[a:b].to_dict("records"),
+            cols.crop_col, cols.uuid_col, review_source="confidence_ranking",
+            suggestions={str(u): str(p) for u, p in zip(rows[cols.uuid_col], rows["predicted_label"])}
+            if cols.uuid_col else None,
+            label_col=cols.label_col, outcome_borders=True))
+
+    def on_rk_export(self, **_):
+        rows, _error = self._ranked()
+        if rows is None or rows.empty:
+            return
+        from lookin.core.export_names import export_name, workspace_part
+        parts = [p for p in (self.rk_true and f"true-{self.rk_true}", self.rk_pred and f"pred-{self.rk_pred}") if p]
+        filename = export_name(workspace_part(self.s.current_workspace, self.state), self.experiment,
+                               "ranked" + ("_" + "_".join(parts) if parts else ""), ext="csv")
+        data = cr.export_frame(self.state, self.experiment, rows, with_scores=True).to_csv(index=False).encode("utf-8")
+        key = self.s.put_download(data, filename, "text/csv")
+        self.s.cmd(download=f"/dl/{self.s.sid}/{key}", filename=filename)
 
     def on_open_gallery(self, t: str = "", p: str = "", **_):
         if self.state.dataset is None or self.experiment not in self.state.experiments:

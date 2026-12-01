@@ -410,3 +410,17 @@ def color_for_experiment(name: str, slots) -> str:
 # ten, so picking one of them is picking what an experiment could have been
 # given anyway); "Other color..." opens the full picker.
 EXPERIMENT_PRESET_COLORS = [f"#{int(r*255):02x}{int(g*255):02x}{int(b*255):02x}" for r, g, b in QUALITATIVE[:10]]
+
+
+def lighter(color: str, amount: float = 0.5) -> str:
+    """`color` ("#rrggbb") mixed with white: the same hue, paler -- how an
+    experiment's plain-argmax series is drawn beside its decision rule's."""
+    text = str(color or "").lstrip("#")
+    if len(text) != 6:
+        return color
+    try:
+        r, g, b = (int(text[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        return color
+    mix = lambda v: int(round(v + (255 - v) * amount))  # noqa: E731
+    return f"#{mix(r):02x}{mix(g):02x}{mix(b):02x}"

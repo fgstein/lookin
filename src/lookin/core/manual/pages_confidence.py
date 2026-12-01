@@ -147,4 +147,45 @@ PAGES = (
         see_also=("margin-entropy", "confidence-threshold", "margin-candidates"),
         keywords=("confidently wrong", "top percentile", "most confident errors", "confusion pair"),
     ),
+    ManualPage(
+        id="confidence-ranking",
+        title="Ranked by score",
+        summary=(
+            "A list, not a statistic: the crops of one true or predicted class, ordered by how sure the "
+            "model is. The most confident cars, the cars an experiment calls trucks most confidently, "
+            "or the crops that score highest for 'truck' whatever they were predicted as."
+        ),
+        shown_in="Confidence tab (\"Ranked by score\"), the confusion-matrix and slice carousels (most confident first)",
+        blocks=(
+            Heading("What is ranked"),
+            Bullets((
+                "Its confidence: the score of the class the crop was predicted as -- the column every tab calls "
+                "the confidence.",
+                "The score of one class: that class's own score column, read on every crop the filters keep, "
+                "whatever it was predicted as. This is how \"the crops most like a truck\" is asked, the ones "
+                "still called something else included.",
+            )),
+            Para(
+                "True class, predicted class and correct-or-wrong filter the rows first. \"View in order\" "
+                "opens every matching crop in the carousel in this order; \"Export CSV\" writes every "
+                "matching row with its rank, uuid, crop, labels, confidence, the ranked score, the dataset's "
+                "metadata and every class's score -- the list to hand to someone, or to read in a notebook."
+            ),
+            Callout(CALLOUT_TIP, "Where to start", (
+                Para(
+                    "True class 'car', predicted as 'truck', highest first: the top of that list is either a "
+                    "labelling mistake or a real blind spot of the model, and a dozen crops tell which. The "
+                    "same list lowest first is the hesitant errors -- usually just hard crops."
+                ),
+            )),
+            Callout(CALLOUT_WARNING, "A score is not a probability", (
+                Para(
+                    "A ranking only needs the scores to be ordered. Reading 0.99 as \"99% sure\" needs them to "
+                    "be calibrated too -- see the Calibration tab."
+                ),
+            )),
+        ),
+        see_also=("confidently-wrong", "margin-entropy", "calibration-error"),
+        keywords=("highest confidence", "most confident", "ranking", "top", "sort by score", "export list"),
+    ),
 )

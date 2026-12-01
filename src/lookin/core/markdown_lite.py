@@ -240,7 +240,20 @@ def escape(text) -> str:
     return _ESCAPE.sub(r"\\\1", str(text))
 
 
-_escape_text = escape
+# A reference to another note (core/wiki.py): kept as typed, not escaped
+# into "\[\[ws:...\]\]".
+_NOTE_REF = re.compile(r"\[\[\s*(?:page|ws)\s*:[^\]\n]+\]\]")
+
+
+def _escape_text(text) -> str:
+    text = str(text)
+    out, last = [], 0
+    for m in _NOTE_REF.finditer(text):
+        out.append(escape(text[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(escape(text[last:]))
+    return "".join(out)
 
 
 def _is_bold(node) -> bool:

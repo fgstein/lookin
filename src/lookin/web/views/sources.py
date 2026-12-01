@@ -141,6 +141,7 @@ class SourcesView(GroupActions, View):
 
     def __init__(self, session):
         super().__init__(session)
+        self.auto_rule_busy = False
         # The TrainHub badges of MLflow experiments, when its index moves.
         from lookin.core.trainhub_links import TrainhubIndex
         key = (session.sid, self.name)
@@ -426,7 +427,8 @@ class SourcesView(GroupActions, View):
 
     def _experiments_card(self) -> str:
         state = self.state
-        right = (h.button("+ From MLflow…", act_attr=self.a("from_mlflow"), small=True, cls="btn-acc")
+        right = (self._auto_rule_html()
+                 + h.button("+ From MLflow…", act_attr=self.a("from_mlflow"), small=True, cls="btn-acc")
                  + h.button("+ Results CSV…", act_attr=self.a("add_row"), small=True))
         if not self.rows:
             body = h.empty("No experiment yet. Add a results CSV, or pick runs from MLflow.")
@@ -442,6 +444,51 @@ class SourcesView(GroupActions, View):
         table = f'<div class="tbl-wrap"><table class="tbl">{head}{"".join(bodies)}</table></div>'
         return h.section("Experiments", f'<div class="flush">{table}</div>', manual="score-diagnostics", right=right,
                          sub=f"{len(self.rows)} · a name edited here changes everywhere, nothing is recomputed")
+
+    def _auto_rule_html(self) -> str:
+        state = self.state
+        method = decision_rule.describe_method(state.decision_method or {})
+        busy = h.spinner("Fitting...") if self.auto_rule_busy else ""
+        return busy + h.checkbox(
+            "Decision rule on every experiment", bool(state.decision_auto), change=self.c("auto_rule"),
+            disabled=self.auto_rule_busy,
+            title=(f"Fit the workspace's decision-rule method to each experiment's own rows and apply it -- to "
+                   f"every experiment loaded now that has no rule, and to each one as it loads. Method: {method}. "
+                   f"It is set in the Decision Rule tab; unticking applies nothing more and leaves the rules "
+                   f"already applied (Revert them there)."))
+
+    def on_auto_rule(self, value=False, **_):
+        state = self.state
+        state.decision_auto = bool(value)
+        if not state.decision_auto or state.dataset is None:
+            self.refresh()
+            return
+        names = [n for n, e in state.experiments.items() if not e.decision_rule]
+        if not names:
+            self.refresh()
+            return
+        self.auto_rule_busy = True
+        self.refresh()
+
+        def run():
+            problems = []
+            self.s.busy.begin("Fitting the decision rule")
+            try:
+                for i, name in enumerate(names):
+                    self.s.busy.detail_text(f"{name} ({i + 1}/{len(names)})")
+                    problem = decision_rule.auto_apply(state, name)
+                    if problem:
+                        problems.append(problem)
+            finally:
+                self.s.busy.end()
+                self.auto_rule_busy = False
+            for problem in problems:
+                self.s.toast(problem, "warn")
+            applied = len(names) - len(problems)
+            if applied:
+                self.s.toast(f"Decision rule fitted and applied to {applied} experiment(s).", "ok")
+            self.s.notify_change()
+        self._bg(run)
 
     @staticmethod
     def _origin_of(row: ExpRow, origins: dict):
@@ -1136,7 +1183,7 @@ class SourcesView(GroupActions, View):
         self.refresh()
         self._bg(self._load_row_sync, r)
 
-    def _load_row_sync(self, r: ExpRow) -> bool:
+    def _load_row_sync(self, r: ExpRow, auto_rule: bool = True) -> bool:
         state = self.state
         if state.dataset is None:
             r.loading = False
@@ -1183,6 +1230,15 @@ class SourcesView(GroupActions, View):
             r.name = name
             msg = f"Loaded ({len(exp.df):,} rows, {exp.n_classes()} classes)"
             msg += self._auto_attach_sidecars(path, r)
+            if auto_rule and state.decision_auto:
+                r.status = ("Fitting the workspace's decision rule...", "busy")
+                self.s.busy.detail_text("fitting the decision rule")
+                self._push()
+                problem = decision_rule.auto_apply(state, name)
+                if problem:
+                    self.s.toast(problem, "warn")
+                elif exp.decision_rule:
+                    msg += " · decision rule fitted and applied"
             r.status = (msg, "success")
             r.overlap = state.uuid_overlap(name)
             self.s.notify_change()
@@ -1286,7 +1342,7 @@ class SourcesView(GroupActions, View):
         self.refresh()
 
     def add_experiment_from_path(self, path: str, suggested_name: str, row: Optional[ExpRow] = None,
-                                 mlflow=None) -> tuple:
+                                 mlflow=None, auto_rule: bool = True) -> tuple:
         """Add a row for an already-available CSV (or use `row`, one already
         listed) and load it now, on the calling thread. Used by MLflow
         loads (`mlflow`: the run it is a copy of, a MountExperiment),
@@ -1297,7 +1353,7 @@ class SourcesView(GroupActions, View):
             row = ExpRow(suggested_name, path)
             row.mlflow = mlflow
             self.rows.append(row)
-        ok = self._load_row_sync(row)
+        ok = self._load_row_sync(row, auto_rule=auto_rule)
         return ok, ("Loaded successfully." if ok else "Failed to load -- check the Sources tab for details.")
 
     def set_row_sidecar_fields(self, name: str, embed_path=None, embed_status=None,
@@ -1474,6 +1530,8 @@ class SourcesView(GroupActions, View):
             dataset_filter=dict(state.dataset_filter or {}),
             experiment_groups=state.groups.definitions([e.name for e in experiments if e.path]),
             show_experiment_groups=state.groups.shown,
+            decision_method=dict(state.decision_method or {}),
+            decision_auto=bool(state.decision_auto),
         )
 
     def _path_for_experiment(self, name: str) -> str:
@@ -1511,6 +1569,8 @@ class SourcesView(GroupActions, View):
         # now, or once a dataset is loaded (_load_held), which may come
         # after a clear_all.
         self.state.groups.adopt(mount.experiment_groups, {}, mount.show_experiment_groups)
+        self.state.decision_method = dict(getattr(mount, "decision_method", None) or {})
+        self.state.decision_auto = bool(getattr(mount, "decision_auto", False))
         self._held_groups = list(mount.experiment_groups)
         # Every experiment listed from the start, each loading in its own
         # row in turn -- not rows appearing one by one as each is done.
@@ -1597,7 +1657,8 @@ class SourcesView(GroupActions, View):
         for e in experiments:
             if not e.path:
                 continue
-            ok, message = self.add_experiment_from_path(e.path, e.name, row=self._take_held_row(e.name, e.path))
+            ok, message = self.add_experiment_from_path(e.path, e.name, row=self._take_held_row(e.name, e.path),
+                                                        auto_rule=not e.decision_rule)
             if not ok:
                 print(f"[lookin] library: could not restore experiment {e.name!r} from {e.path}: {message}", flush=True)
                 continue

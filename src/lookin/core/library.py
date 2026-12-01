@@ -259,6 +259,11 @@ class Mount:
     # whether the charts draw them (the one-click switch).
     experiment_groups: list = field(default_factory=list)
     show_experiment_groups: bool = True
+    # The decision-rule method of the workspace (core/decision_rule.py
+    # normalize_method; {} for the default) and whether it is fitted and
+    # applied to each experiment as it loads.
+    decision_method: dict = field(default_factory=dict)
+    decision_auto: bool = False
 
     def label(self) -> str:
         return Path(self.dataset_path).name or self.dataset_path
@@ -344,6 +349,10 @@ def mount_from_dict(raw: dict) -> Mount:
         for g in (groups if isinstance(groups, list) else []) if isinstance(g, dict) and g.get("id")]
     shown = kwargs.pop("show_experiment_groups", True)
     kwargs["show_experiment_groups"] = shown if isinstance(shown, bool) else str(shown).lower() not in ("false", "0", "")
+    method = kwargs.pop("decision_method", {})
+    kwargs["decision_method"] = dict(method) if isinstance(method, dict) else {}
+    auto = kwargs.pop("decision_auto", False)
+    kwargs["decision_auto"] = auto if isinstance(auto, bool) else str(auto).lower() in ("true", "1")
     # Typed the way the rest of the app uses them. A hand-edited manifest
     # with "dataset_size": "big" or "dataset_path": 5 otherwise loads fine
     # and raises later, from Mount.exists()/changed_on_disk() -- which the
@@ -356,7 +365,8 @@ def mount_from_dict(raw: dict) -> Mount:
                 kwargs[name] = float(value or 0.0)
             except (TypeError, ValueError):
                 kwargs[name] = 0.0
-        elif name not in ("dataset_filter", "experiment_groups", "show_experiment_groups"):
+        elif name not in ("dataset_filter", "experiment_groups", "show_experiment_groups",
+                          "decision_method", "decision_auto"):
             kwargs[name] = "" if value is None else str(value)
     return Mount(experiments=experiments, **kwargs)
 

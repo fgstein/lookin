@@ -327,9 +327,37 @@ METRIC_MISS_RATE = "miss_rate"
 METRIC_SUPPORT = "support"
 METRIC_PREDICTED = "predicted"
 
+METRIC_SPECIFICITY = "specificity"
+# ...and the ones that need the scores, not only the predictions: computed
+# per slice by metrics.compute_metrics, the Metrics tab's own function, so a
+# slice's AP is the Summary table's AP on fewer rows. Keys are
+# ExperimentMetrics attribute names.
+METRIC_BALANCED_ACCURACY = "balanced_accuracy"
+METRIC_WEIGHTED_F1 = "weighted_f1"
+METRIC_MCC = "mcc"
+METRIC_KAPPA = "cohen_kappa"
+METRIC_MACRO_ROC_AUC = "macro_roc_auc"
+METRIC_WEIGHTED_ROC_AUC = "weighted_roc_auc"
+METRIC_MACRO_AP = "macro_avg_precision"
+METRIC_WEIGHTED_AP = "weighted_avg_precision"
+METRIC_MACRO_F1_MAX = "macro_f1_max"
+METRIC_LOG_LOSS = "log_loss"
+METRIC_BRIER = "brier_score"
+METRIC_ECE = "ece"
+SCORE_METRICS = (
+    METRIC_BALANCED_ACCURACY, METRIC_WEIGHTED_F1, METRIC_MCC, METRIC_KAPPA, METRIC_MACRO_ROC_AUC,
+    METRIC_WEIGHTED_ROC_AUC, METRIC_MACRO_AP, METRIC_WEIGHTED_AP, METRIC_MACRO_F1_MAX, METRIC_LOG_LOSS,
+    METRIC_BRIER, METRIC_ECE,
+)
+# One class's ranking metrics, from its own score column.
+METRIC_ROC_AUC = "roc_auc"
+METRIC_AP = "average_precision"
+METRIC_F1_MAX = "f1_max"
+CLASS_SCORE_METRICS = (METRIC_ROC_AUC, METRIC_AP, METRIC_F1_MAX)
+
 PER_CLASS_METRICS = (
-    METRIC_RECALL, METRIC_PRECISION, METRIC_F1, METRIC_FALSE_ALARM,
-    METRIC_MISS_RATE, METRIC_SUPPORT, METRIC_PREDICTED,
+    METRIC_RECALL, METRIC_PRECISION, METRIC_F1, METRIC_SPECIFICITY, METRIC_FALSE_ALARM,
+    METRIC_MISS_RATE, METRIC_ROC_AUC, METRIC_AP, METRIC_F1_MAX, METRIC_SUPPORT, METRIC_PREDICTED,
 )
 # Row counts rather than rates: they share no y axis with the rest and have
 # no confidence interval to draw.
@@ -338,7 +366,11 @@ COUNT_METRICS = (METRIC_SUPPORT, METRIC_PREDICTED)
 # Metrics a *high* value of which is the bad news. "Worst first" is the
 # default order, so getting this wrong would put the best slices at the top
 # of a table read as a list of problems.
-HIGHER_IS_WORSE = (METRIC_FALSE_ALARM, METRIC_MISS_RATE)
+HIGHER_IS_WORSE = (METRIC_FALSE_ALARM, METRIC_MISS_RATE, METRIC_LOG_LOSS, METRIC_BRIER, METRIC_ECE)
+# Not bounded by 1: the chart does not clamp their axis.
+UNBOUNDED_METRICS = (METRIC_LOG_LOSS,)
+# Between -1 and 1.
+SIGNED_METRICS = (METRIC_MCC, METRIC_KAPPA)
 
 
 @dataclass
@@ -361,6 +393,11 @@ class SliceRow:
     # slice at all: a class that disappears from a slice is a finding, and
     # a table whose columns changed per row could not show it.
     per_class: dict = field(default_factory=dict)
+    # The score-based metrics (SCORE_METRICS -> value) and each class's
+    # ranking ones (label -> {CLASS_SCORE_METRICS -> value}); empty when
+    # the report was built without the scores.
+    scores: dict = field(default_factory=dict)
+    class_scores: dict = field(default_factory=dict)
 
     @property
     def small(self) -> bool:
@@ -394,6 +431,8 @@ def metric_fraction(row: SliceRow, metric: str, class_label=None) -> tuple:
         return counts.tp, counts.predicted
     if metric == METRIC_FALSE_ALARM:
         return counts.fp, counts.negatives
+    if metric == METRIC_SPECIFICITY:
+        return counts.tn, counts.negatives
     if metric == METRIC_MISS_RATE:
         return counts.fn, counts.support
     return None, None  # F1 is not a proportion of anything countable
@@ -406,6 +445,12 @@ def metric_value(row: SliceRow, metric: str, class_label=None) -> float:
     result at the bottom of the axis."""
     if metric in (METRIC_ACCURACY, METRIC_MACRO_F1, METRIC_MEAN_CONFIDENCE):
         return float(getattr(row, metric))
+    if metric in SCORE_METRICS:
+        value = row.scores.get(metric)
+        return float("nan") if value is None else float(value)
+    if metric in CLASS_SCORE_METRICS:
+        value = row.class_scores.get(str(class_label), {}).get(metric)
+        return float("nan") if value is None else float(value)
     counts = row.per_class.get(class_label)
     if counts is None:
         return float("nan")
@@ -508,7 +553,8 @@ def _class_counts(y_true: np.ndarray, y_pred: np.ndarray, class_labels: list) ->
 
 
 def slice_report(experiment: str, merged: pd.DataFrame, label_col: str, spec: SliceSpec,
-                 class_labels: Optional[list] = None) -> SliceReport:
+                 class_labels: Optional[list] = None, score_cols: Optional[list] = None,
+                 labels_for_cols: Optional[list] = None) -> SliceReport:
     """Per-slice metrics for one experiment, in the spec's order.
 
     `merged` is AppState.merged(experiment) -- so it already carries the
@@ -520,6 +566,11 @@ def slice_report(experiment: str, merged: pd.DataFrame, label_col: str, spec: Sl
     Passed in rather than derived here so that two experiments covering
     different subsets of the data still produce tables with the same
     columns; derived from this experiment's own rows when omitted.
+
+    `score_cols` / `labels_for_cols` (the experiment's score columns and
+    their class labels): when given, every row also carries the
+    score-based metrics (SCORE_METRICS, CLASS_SCORE_METRICS), computed
+    by metrics.compute_metrics on that slice's rows.
     """
     if spec.column not in merged.columns or len(merged) == 0:
         return SliceReport(experiment=experiment, column=spec.column)
@@ -537,6 +588,9 @@ def slice_report(experiment: str, merged: pd.DataFrame, label_col: str, spec: Sl
         overall=_row("all rows", correct_all, confidence_all, y_true_all, y_pred_all,
                      class_labels),
     )
+    with_scores = bool(score_cols) and all(c in merged.columns for c in score_cols)
+    if with_scores:
+        _add_scores(report.overall, merged, label_col, score_cols, labels_for_cols or [])
 
     order = list(spec.names)
     if spec.n_missing:
@@ -550,13 +604,31 @@ def slice_report(experiment: str, merged: pd.DataFrame, label_col: str, spec: Sl
         mask = names == value
         if not mask.any() and value == MISSING_SLICE:
             continue
-        report.rows.append(_row(
+        row = _row(
             value, correct_all[mask], confidence_all[mask], y_true_all[mask], y_pred_all[mask],
             class_labels,
-        ))
+        )
+        if with_scores and mask.any():
+            _add_scores(row, merged[mask], label_col, score_cols, labels_for_cols or [])
+        report.rows.append(row)
 
     report.n_unassigned = int((names == "").sum())
     return report
+
+
+def _add_scores(row: SliceRow, frame: pd.DataFrame, label_col: str, score_cols: list,
+                labels_for_cols: list) -> None:
+    """Fill a row's score-based metrics from the Metrics tab's own
+    computation on the slice's rows."""
+    from lookin.core.metrics import compute_metrics
+
+    m = compute_metrics(row.value, frame, label_col, score_cols, list(labels_for_cols))
+    row.scores = {key: float(getattr(m, key)) for key in SCORE_METRICS}
+    if len(m.per_class):
+        pc = m.per_class.set_index("label")
+        row.class_scores = {
+            str(label): {key: float(pc.at[label, key]) for key in CLASS_SCORE_METRICS}
+            for label in pc.index}
 
 
 def sort_rows(rows: list, how: str = SORT_WORST, min_rows: int = DEFAULT_MIN_ROWS,

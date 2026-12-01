@@ -311,7 +311,9 @@ def get_workspace(workspace_id: str) -> dict:
     })
 
 
-def get_metrics(workspace_id: str, experiments: list | None = None) -> dict:
+def get_metrics(workspace_id: str, experiments: list | None = None, decision_rules: str = "applied") -> dict:
+    if decision_rules != "applied":
+        return evaluate(workspace_id, experiments, decision_rules=decision_rules)
     with _lock:
         entry = _entry(workspace_id)
         state = entry.loaded.state
@@ -436,7 +438,8 @@ def select_rows(state, experiment: str = "", true_label=None, predicted_label=No
 
 def get_examples(workspace_id: str, experiment: str = "", true_label: str | None = None,
                  predicted_label: str | None = None, errors_only: bool = True, where: str = "",
-                 sort: str = SORT_MOST_CONFIDENT, limit: int = DEFAULT_TOP) -> dict:
+                 sort: str = SORT_MOST_CONFIDENT, limit: int = DEFAULT_TOP, offset: int = 0,
+                 score_of: str | None = None) -> dict:
     with _lock:
         entry = _entry(workspace_id)
         name = _experiment_name(entry, experiment) if experiment else ""
@@ -445,13 +448,25 @@ def get_examples(workspace_id: str, experiment: str = "", true_label: str | None
             raise ValueError("This workspace has no dataset loaded.")
         cols = state.dataset.columns
         rows = select_rows(state, name, true_label, predicted_label, errors_only and bool(name), where, sort)
+        score_col = None
+        if score_of is not None:
+            if not name:
+                raise ValueError("score_of needs an experiment.")
+            from lookin.core.confidence_ranking import score_column
+            score_col = score_column(state.experiments[name], score_of)
+            if sort != SORT_DATASET:
+                rows = rows.sort_values(score_col, ascending=sort == SORT_LEAST_CONFIDENT, kind="stable")
         metadata = state.dataset.metadata_columns()[:MAX_EXAMPLE_METADATA_COLUMNS]
         workspace_id = entry.loaded.workspace.id
         examples = []
-        for _, r in rows.head(_top(limit)).iterrows():
+        offset = max(0, int(offset or 0))
+        page = rows.iloc[offset: offset + _top(limit)]
+        for _, r in page.iterrows():
             item = {"uuid": r[cols.uuid_col] if cols.uuid_col else None, "label": r[cols.label_col]}
             if name:
                 item.update(predicted_label=r["predicted_label"], confidence=r["predicted_score"])
+                if score_col is not None:
+                    item[f"score_of_{score_of}"] = r[score_col]
             item["crop"] = r[cols.crop_col]
             item["metadata"] = {c: r[c] for c in metadata if c in r}
             if cols.uuid_col:
@@ -459,7 +474,9 @@ def get_examples(workspace_id: str, experiment: str = "", true_label: str | None
             examples.append(item)
         out = _context(entry, "gallery")
         out.update(experiment=name or None, n_matching=len(rows),
-                   sorted_by=sort if name else SORT_DATASET, examples=examples)
+                   sorted_by=(sort if name else SORT_DATASET) + (f" (score of {score_of})" if score_col else ""),
+                   offset=offset, next_offset=offset + len(examples) if offset + len(examples) < len(rows) else None,
+                   examples=examples)
         return _clean(out)
 
 
@@ -809,14 +826,12 @@ def get_confidence(workspace_id: str, experiment: str) -> dict:
 
 # ---- slices ----------------------------------------------------------------
 
-SLICE_METRICS = (sl.METRIC_ACCURACY, sl.METRIC_MACRO_F1, sl.METRIC_MEAN_CONFIDENCE, sl.METRIC_RECALL,
-                 sl.METRIC_PRECISION, sl.METRIC_F1, sl.METRIC_FALSE_ALARM, sl.METRIC_MISS_RATE,
-                 sl.METRIC_SUPPORT, sl.METRIC_PREDICTED)
+SLICE_METRICS = (sl.METRIC_ACCURACY, sl.METRIC_MACRO_F1, sl.METRIC_MEAN_CONFIDENCE, *sl.SCORE_METRICS,
+                 *sl.PER_CLASS_METRICS)
 SLICE_BINNINGS = (sl.BINNING_AUTO, sl.BINNING_VALUES, sl.BINNING_QUANTILE)
 SLICE_SORTS = (sl.SORT_WORST, sl.SORT_VALUE, sl.SORT_SIZE)
 # The metrics that are about one class, and need it named.
-CLASS_SLICE_METRICS = (sl.METRIC_RECALL, sl.METRIC_PRECISION, sl.METRIC_F1, sl.METRIC_FALSE_ALARM,
-                       sl.METRIC_MISS_RATE, sl.METRIC_SUPPORT, sl.METRIC_PREDICTED)
+CLASS_SLICE_METRICS = sl.PER_CLASS_METRICS
 
 
 def compute_slices(state, column: str, names: list, binning: str = sl.BINNING_AUTO,
@@ -828,8 +843,12 @@ def compute_slices(state, column: str, names: list, binning: str = sl.BINNING_AU
         raise ValueError(f"No column {column!r} in the dataset.")
     spec = sl.build_spec(state.dataset.df[column], bins=max(2, min(int(bins), sl.MAX_BINS)), binning=binning)
     labels = [str(label) for label in state.dataset.labels()]
-    reports = {n: sl.slice_report(n, state.merged(n), state.dataset.columns.label_col, spec, class_labels=labels)
-               for n in names}
+    reports = {}
+    for n in names:
+        exp = state.experiments[n]
+        reports[n] = sl.slice_report(n, state.merged(n), state.dataset.columns.label_col, spec, class_labels=labels,
+                                     score_cols=list(exp.score_cols),
+                                     labels_for_cols=list(exp.class_labels[: len(exp.score_cols)]))
     return spec, reports
 
 
@@ -842,7 +861,8 @@ def check_slice_metric(metric: str, class_label) -> None:
 
 def get_slices(workspace_id: str, column: str, experiments: list | None = None, metric: str = sl.METRIC_ACCURACY,
                class_label: str | None = None, binning: str = sl.BINNING_AUTO, bins: int = sl.DEFAULT_BINS,
-               min_rows: int = sl.DEFAULT_MIN_ROWS, sort: str = sl.SORT_WORST, top: int = DEFAULT_TOP) -> dict:
+               min_rows: int = sl.DEFAULT_MIN_ROWS, sort: str = sl.SORT_WORST, top: int = DEFAULT_TOP,
+               offset: int = 0) -> dict:
     """Every experiment scored again on each slice of a dataset column --
     "94%, except 61% on this sensor". Each slice carries its row count and,
     for accuracy, its 95% Wilson interval; slices under `min_rows` are
@@ -862,7 +882,8 @@ def get_slices(workspace_id: str, column: str, experiments: list | None = None, 
                                                       class_label=class_label)]
         rows_by_name = {n: {row.value: row for row in r.rows} for n, r in reports.items()}
         slices = []
-        for value in ordered[:_top(top)]:
+        offset = max(0, int(offset or 0))
+        for value in ordered[offset: offset + _top(top)]:
             item = {"slice": value, "rows": rows_by_name[names[0]][value].n,
                     "small": rows_by_name[names[0]][value].is_small(int(min_rows))}
             for n in names:
@@ -876,7 +897,8 @@ def get_slices(workspace_id: str, column: str, experiments: list | None = None, 
             slices.append(item)
         out = _context(entry, "metrics")
         out.update(column=column, metric=metric, class_label=class_label, binning=binning, sort=sort,
-                   min_rows=int(min_rows), n_slices=len(ordered),
+                   min_rows=int(min_rows), n_slices=len(ordered), offset=offset,
+                   next_offset=offset + len(slices) if offset + len(slices) < len(ordered) else None,
                    overall={n: sl.metric_value(r.overall, metric, class_label) for n, r in reports.items()
                             if r.overall is not None},
                    slices=slices)
@@ -892,7 +914,8 @@ CANDIDATE_SOURCES = ("margin", "confident_errors", "all_errors", "consensus")
 
 def find_cleaning_candidates(workspace_id: str, source: str = "confident_errors", experiment: str = "",
                              limit: int = DEFAULT_TOP, min_margin: float = 0.0, min_agreeing: int = 2,
-                             class_label: str | None = None, match: str = cand.MATCH_LABEL) -> dict:
+                             class_label: str | None = None, match: str = cand.MATCH_LABEL,
+                             offset: int = 0) -> dict:
     """The Cleaning tab's candidate search: crops whose label is worth a
     second look, most suspicious first, each with what the evidence
     suggests instead."""
@@ -907,7 +930,10 @@ def find_cleaning_candidates(workspace_id: str, source: str = "confident_errors"
             raise ValueError("This workspace has no dataset loaded.")
         cols = state.dataset.columns
         class_filter = cand.ClassFilter(class_label, match) if class_label is not None else None
-        limit = _top(limit)
+        offset = max(0, int(offset or 0))
+        page_size = _top(limit)
+        # One more than the page: whether there is a next one.
+        limit = offset + page_size + 1
         if source == "consensus":
             if len(state.experiments) < 2:
                 raise ValueError("Consensus needs at least two loaded experiments.")
@@ -931,10 +957,14 @@ def find_cleaning_candidates(workspace_id: str, source: str = "confident_errors"
         workspace = entry.loaded.workspace.id
         rows = [{"uuid": c.uuid, "label": c.label, "suggestion": c.suggestion or None, "score": c.score,
                  "detail": dict(c.detail), "open_url": links.link(workspace, crop=c.uuid, experiment=name)}
-                for c in found.candidates[:limit]]
+                for c in found.candidates[offset:offset + page_size]]
         out = _context(entry, "cleaning")
         out.update(source=source, name=found.name, n_found=len(found), candidates=rows,
-                   review_source=found.source)
+                   review_source=found.source, offset=offset,
+                   next_offset=offset + len(rows) if offset + len(rows) < len(found) else None)
+        if source in ("margin", "confident_errors", "consensus") and len(found) > offset + page_size:
+            out["n_found"] = None
+            out["n_found_note"] = "more than this page: page on with next_offset"
         if found.note:
             out["note"] = found.note
         if state.split_kind == "train":
@@ -1206,4 +1236,502 @@ def get_notes(workspace_id: str) -> dict:
         "exists": text is not None, "notes": text or "",
         "warnings": [] if text is not None else ["This workspace has no notes yet: write_notes starts them, "
                                                   "or opening its Notes tab writes the title and a recap."],
+    })
+
+
+# ---- several experiments in one call ------------------------------------------------
+
+_CONTEXT_KEYS = ("workspace_id", "workspace", "open_url", "split", "labels", "review_versions_available", "warnings")
+
+
+def for_experiments(tool, workspace_id: str, experiment: str = "", experiments: list | None = None, **kwargs) -> dict:
+    """`tool` (a one-experiment reading tool) for one experiment, or for
+    each of `experiments` -- every experiment of the workspace when the
+    list is empty and no experiment is named -- in one answer: the
+    workspace's context once, then {"results": {experiment: answer}}."""
+    if experiment and not experiments:
+        return tool(workspace_id, experiment, **kwargs)
+    with _lock:
+        entry = _entry(workspace_id)
+        names = ([_experiment_name(entry, n) for n in experiments] if experiments
+                 else list(entry.loaded.state.experiments))
+    if not names:
+        raise ValueError("No experiment is loaded in this workspace.")
+    results, out = {}, None
+    for name in names:
+        answer = tool(workspace_id, name, **kwargs)
+        if out is None:
+            out = {k: answer[k] for k in _CONTEXT_KEYS if k in answer}
+        results[name] = {k: v for k, v in answer.items() if k not in _CONTEXT_KEYS}
+    out["results"] = results
+    return out
+
+
+# ---- what-if: metrics under hypotheses, writing nothing ----------------------------
+
+RULES_APPLIED = "applied"
+RULES_PLAIN = "plain"
+RULES_BOTH = "both"
+RULE_MODES = (RULES_APPLIED, RULES_PLAIN, RULES_BOTH)
+
+
+class _ReviewedLabels:
+    """Within the tool lock: read the merged frames through the review
+    overlay (one version of it) for the time of one answer, then put the
+    workspace back as every other tool reads it."""
+
+    def __init__(self, state, on: bool, version: str = ""):
+        self.state, self.on, self.version = state, on, version
+
+    def __enter__(self):
+        state = self.state
+        self.before = (state.use_reviewed_labels, state.review_version_id)
+        if self.on:
+            if state.review is None or not state.review.versions:
+                raise ValueError("This workspace's dataset has no review decisions to read the labels through.")
+            if self.version and self.version not in state.review.versions:
+                raise ValueError(f"No review version {self.version!r}; available: "
+                                 f"{', '.join(sorted(state.review.versions))}.")
+            state.use_reviewed_labels = True
+            state.review_version_id = self.version or None
+        return self
+
+    def __exit__(self, *exc):
+        self.state.use_reviewed_labels, self.state.review_version_id = self.before
+        return False
+
+
+def _frame(state, name: str, mode: str = RULES_APPLIED, biases: dict | None = None, where: str = ""):
+    """The merged rows of one experiment as asked: with its decision rule
+    (as applied), with its scores as read (plain), or with `biases`
+    (class label -> bias) instead of any rule; restricted by `where`."""
+    exp = state.experiments[name]
+    cols = state.dataset.columns
+    if biases:
+        frame = state.raw_merged(name)
+        labels = list(exp.class_labels[: len(exp.score_cols)])
+        space, reason = dr.score_space(frame[exp.score_cols].to_numpy())
+        if space is None:
+            raise ValueError(f"No bias can be applied to {name!r}'s scores: {reason}")
+        vector, _left = dr.biases_from_labels(labels, biases)
+        frame = dr.apply_to_frame(frame, cols.label_col, exp.score_cols, labels, space, vector)
+    elif mode == RULES_PLAIN:
+        frame = state.raw_merged(name)
+    else:
+        frame = state.merged(name)
+    if where:
+        frame = frame[dsf.query_mask(frame, where).reindex(frame.index, fill_value=False).to_numpy()]
+    return frame
+
+
+def evaluate(workspace_id: str, experiments: list | None = None, biases: dict | None = None,
+             decision_rules: str = RULES_APPLIED, where: str = "", reviewed_labels: bool = False,
+             review_version: str = "", uncertainty: bool = False, resamples: int = 200) -> dict:
+    """Summary metrics of each experiment under hypotheses, without changing
+    the workspace: biases tried as a decision rule, with or without the rule
+    applied, on a subset of rows, through the review's labels; optionally
+    with bootstrap intervals."""
+    from lookin.core import uncertainty as un
+
+    if decision_rules not in RULE_MODES:
+        raise ValueError(f"decision_rules must be one of {', '.join(RULE_MODES)}; got {decision_rules!r}.")
+    with _lock:
+        entry = _entry(workspace_id)
+        state = entry.loaded.state
+        if state.dataset is None:
+            raise ValueError("This workspace has no dataset loaded.")
+        names = [_experiment_name(entry, n) for n in experiments] if experiments else list(state.experiments)
+        cols = state.dataset.columns
+        rows = []
+        with _ReviewedLabels(state, reviewed_labels, review_version):
+            for name in names:
+                exp = state.experiments[name]
+                ruled = bool(exp.decision_rule)
+                variants = [(RULES_APPLIED, name)]
+                if biases:
+                    variants = [("biases", name)]
+                elif ruled and decision_rules == RULES_PLAIN:
+                    variants = [(RULES_PLAIN, name)]
+                elif ruled and decision_rules == RULES_BOTH:
+                    variants = [(RULES_APPLIED, name), (RULES_PLAIN, name)]
+                for mode, n in variants:
+                    frame = _frame(state, n, mode, biases if mode == "biases" else None, where)
+                    m = compute_metrics(n, frame, cols.label_col, exp.score_cols, exp.class_labels)
+                    row = {"experiment": n, "read_as": ("with the biases given" if mode == "biases" else
+                                                        "plain argmax" if mode == RULES_PLAIN or not ruled
+                                                        else "with its decision rule"),
+                           "n_samples": m.n_samples}
+                    row.update({f: getattr(m, f) for f in SUMMARY_FIELDS})
+                    if uncertainty and len(frame):
+                        problem = un.prepare(frame, cols.label_col, list(exp.score_cols),
+                                             list(exp.class_labels[: len(exp.score_cols)]))
+                        boot = un.bootstrap(problem, resamples)
+                        row["intervals_95"] = {k: [iv.low, iv.high] for k, iv in boot.intervals.items()}
+                    rows.append(row)
+        out = _context(entry, "metrics")
+        if reviewed_labels:
+            out["labels"] = f"reviewed ({review_version or 'active version'})"
+        out.update(where=where or None, decision_rules=decision_rules if not biases else "biases given",
+                   experiments=rows, changed_nothing=True)
+        return _clean(out)
+
+
+# ---- the rows themselves, as files ---------------------------------------------------
+
+def predictions_frame(state, name: str, where: str = "", true_label=None, predicted_label=None,
+                      outcome: str = "all", score_of=None, ascending: bool = False, with_scores: bool = True,
+                      decision_rules: str = RULES_APPLIED) -> pd.DataFrame:
+    """The table export_predictions writes: one row per crop, ranked."""
+    from lookin.core import confidence_ranking as cr
+
+    rows = cr.rank_rows(state, name, true_label, predicted_label, outcome, where, score_of, ascending,
+                        raw=decision_rules == RULES_PLAIN)
+    out = cr.export_frame(state, name, rows, with_scores=with_scores)
+    review = state.review
+    uuid_col = state.dataset.columns.uuid_col
+    if review is not None and review.versions and uuid_col in out:
+        decisions = review.effective()
+        out["review_status"] = [getattr(decisions.get(str(u)), "status", "") for u in out[uuid_col]]
+        out["review_new_label"] = [getattr(decisions.get(str(u)), "new_label", "") for u in out[uuid_col]]
+    return out
+
+
+def export_predictions(workspace_id: str, experiment: str, dest: str = "", where: str = "",
+                       true_label: str | None = None, predicted_label: str | None = None, outcome: str = "all",
+                       score_of: str | None = None, ascending: bool = False, with_scores: bool = True,
+                       decision_rules: str = RULES_APPLIED) -> dict:
+    """Every crop of one experiment as a CSV: rank, uuid, crop, true label,
+    prediction, confidence, the ranked score, correct, review status, the
+    dataset's metadata and (with_scores) every class's score."""
+    from lookin.core import agent_outputs as outputs
+    from lookin.core.export_names import export_name
+
+    if decision_rules not in (RULES_APPLIED, RULES_PLAIN):
+        raise ValueError("decision_rules must be 'applied' or 'plain' for an export.")
+    with _lock:
+        entry = _entry(workspace_id)
+        name = _experiment_name(entry, experiment)
+        state = entry.loaded.state
+        table = predictions_frame(state, name, where, true_label, predicted_label, outcome, score_of, ascending,
+                                  with_scores, decision_rules)
+        path = outputs.destination(dest, export_name(entry.loaded.workspace.label(), name, "predictions", ext="csv"))
+        table.to_csv(path, index=False)
+        out = _context(entry, "confidence")
+        out.update(outputs.file_answer(path), experiment=name, rows=len(table), columns=list(table.columns))
+        return _clean(out)
+
+
+def export_embeddings(workspace_id: str, experiment: str, dest: str = "", where: str = "",
+                      sample: int | None = None, seed: int = 0) -> dict:
+    """One experiment's embeddings as an .npz: uuid, embeddings (N, D),
+    label, predicted_label, confidence -- the evaluated rows that have one,
+    optionally restricted by `where` and sampled."""
+    from lookin.core import agent_outputs as outputs
+    from lookin.core.export_names import export_name
+
+    with _lock:
+        entry = _entry(workspace_id)
+        name = _experiment_name(entry, experiment)
+        ensure_embeddings(entry, name)
+        state = entry.loaded.state
+        exp = state.experiments[name]
+        if exp.embeddings is None:
+            raise ValueError(f"Experiment {name!r} has no embeddings sidecar.")
+        cols = state.dataset.columns
+        frame = _frame(state, name, where=where)
+        emb, mask = exp.aligned_embeddings(frame, cols.uuid_col)
+        frame = frame[mask]
+        emb = emb[mask] if len(mask) else emb
+        if sample and len(frame) > int(sample):
+            pick = np.sort(np.random.default_rng(seed).choice(len(frame), int(sample), replace=False))
+            frame, emb = frame.iloc[pick], emb[pick]
+        path = outputs.destination(dest, export_name(entry.loaded.workspace.label(), name, "embeddings", ext="npz"))
+        # Fixed-width text, not object arrays: readable with allow_pickle=False.
+        np.savez_compressed(path, uuid=np.asarray(frame[cols.uuid_col].astype(str).tolist(), dtype=str),
+                            embeddings=emb,
+                            label=np.asarray(frame[cols.label_col].astype(str).tolist(), dtype=str),
+                            predicted_label=np.asarray(frame["predicted_label"].astype(str).tolist(), dtype=str),
+                            confidence=frame["predicted_score"].to_numpy(dtype=np.float32))
+        out = _context(entry, "embeddings")
+        out.update(outputs.file_answer(path), experiment=name, rows=int(len(frame)),
+                   dimensions=int(emb.shape[1]) if emb.ndim == 2 else 0,
+                   arrays=["uuid", "embeddings", "label", "predicted_label", "confidence"])
+        return _clean(out)
+
+
+# ---- uncertainty ------------------------------------------------------------------
+
+def get_metric_uncertainty(workspace_id: str, experiments: list | None = None, resamples: int = 200,
+                           cluster_column: str = "", with_ranking: bool = False, explain: str = "",
+                           metric: str = "macro_f1", split_column: str = "", where: str = "",
+                           top: int = DEFAULT_TOP) -> dict:
+    """Bootstrap intervals of each experiment's metrics and, for the
+    experiment named in `explain`, where the noise comes from: classes,
+    crops (jackknife influence), values of `split_column`, and the spread
+    across the runs of an experiment group."""
+    from lookin.core import uncertainty as un
+
+    if metric not in un.DECOMPOSABLE:
+        raise ValueError(f"metric must be one of {', '.join(un.DECOMPOSABLE)}; got {metric!r}.")
+    with _lock:
+        entry = _entry(workspace_id)
+        state = entry.loaded.state
+        if state.dataset is None:
+            raise ValueError("This workspace has no dataset loaded.")
+        cols = state.dataset.columns
+        names = [_experiment_name(entry, n) for n in experiments] if experiments else list(state.experiments)
+        explain = _experiment_name(entry, explain) if explain else ""
+        if explain and explain not in names:
+            names.append(explain)
+        rows, kept = [], {}
+        for name in names:
+            exp = state.experiments[name]
+            frame = _frame(state, name, where=where)
+            if cluster_column and cluster_column not in frame:
+                raise ValueError(f"No column {cluster_column!r} in the dataset.")
+            problem = un.prepare(frame, cols.label_col, list(exp.score_cols),
+                                 list(exp.class_labels[: len(exp.score_cols)]), uuid_col=cols.uuid_col or "",
+                                 with_scores=with_ranking)
+            boot = un.bootstrap(problem, resamples,
+                                clusters=frame[cluster_column].to_numpy() if cluster_column else None,
+                                cluster_col=cluster_column, with_ranking=with_ranking)
+            row = {"experiment": name, "n_rows": boot.n_rows, "resamples": boot.resamples,
+                   "metrics": {k: iv.as_dict() for k, iv in boot.intervals.items()}}
+            if cluster_column:
+                row["n_groups"] = boot.n_clusters
+                row["design_effect"] = {k: boot.design_effect(k) for k in boot.intervals}
+            rows.append(row)
+            kept[name] = (problem, boot, frame)
+        out = _context(entry, "metrics")
+        out.update(where=where or None, cluster_column=cluster_column or None, level=0.95, experiments=rows)
+        spread = un.replicate_spread({n: {k: iv.value for k, iv in b.intervals.items()}
+                                      for n, (_p, b, _f) in kept.items()}, state.groups)
+        if spread:
+            out["across_runs_of_a_group"] = spread
+        if explain:
+            problem, boot, frame = kept[explain]
+            shares = un.class_shares(problem, boot, metric).head(_top(top))
+            infl = un.influence(problem, metric)
+            order = np.argsort(-np.abs(infl), kind="stable")[:_top(top)]
+            wid = entry.loaded.workspace.id
+            crops = []
+            for i in order:
+                uuid = str(problem.uuids[i]) if problem.uuids is not None else None
+                crops.append({"uuid": uuid,
+                              "label": problem.labels[problem.t[i]] if problem.t[i] >= 0 else None,
+                              "predicted_label": problem.labels[problem.p[i]] if problem.p[i] >= 0 else None,
+                              "effect": float(infl[i]),
+                              "open_url": links.link(wid, crop=uuid, experiment=explain) if uuid else None})
+            noise = {"experiment": explain, "metric": metric,
+                     "classes": shares.to_dict(orient="records"), "crops": crops}
+            if split_column:
+                if split_column not in frame:
+                    raise ValueError(f"No column {split_column!r} in the dataset.")
+                split = un.column_shares(problem, frame[split_column].to_numpy(), metric,
+                                         resamples=max(un.MIN_RESAMPLES, boot.resamples // 2))
+                noise["by_" + "column"] = {"column": split_column, "values": split.head(_top(top)).to_dict(orient="records"),
+                                           "values_not_measured": split.attrs.get("not_measured", 0)}
+            out["where_the_noise_comes_from"] = noise
+        return _clean(out)
+
+
+# ---- two experiments, with significance -------------------------------------------
+
+COMPARE_SORTS = ("churn", "net", "regressions", "fixes")
+VERDICT_WITHIN_NOISE = "within_sampling_noise"
+VERDICT_SAMPLING_ONLY = "resolved_sampling_only"
+VERDICT_BELOW_FLOOR = "below_noise_floor"
+VERDICT_RESOLVED = "resolved"
+
+
+def compare_experiments_detailed(workspace_id: str, baseline: str, candidate: str, top: int = DEFAULT_TOP,
+                                 offset: int = 0, where: str = "", significance: bool = True,
+                                 resamples: int = 200, cluster_column: str = "", sort: str = "churn") -> dict:
+    """compare_experiments with what it takes to decide: intervals on both
+    accuracies, the paired bootstrap of every metric's change, McNemar on
+    the fixes and regressions, per-class churn, the crops that moved
+    between cells, the noise across runs when replicates exist, and a
+    verdict."""
+    from lookin.core import uncertainty as un
+
+    if sort not in COMPARE_SORTS:
+        raise ValueError(f"sort must be one of {', '.join(COMPARE_SORTS)}; got {sort!r}.")
+    with _lock:
+        entry = _entry(workspace_id)
+        baseline = _experiment_name(entry, baseline)
+        candidate = _experiment_name(entry, candidate)
+        state = entry.loaded.state
+        cols = state.dataset.columns
+        joined = cmp.build_comparison(state, baseline, candidate)
+        if where:
+            keep = set(_frame(state, baseline, where=where)[cols.uuid_col].astype(str))
+            joined = joined[joined[cols.uuid_col].astype(str).isin(keep)]
+        n = len(joined)
+        fixes = int((joined[cmp.COL_OUTCOME] == cmp.OUTCOME_FIX).sum())
+        regressions = int((joined[cmp.COL_OUTCOME] == cmp.OUTCOME_REGRESSION).sum())
+        right_a = int(((joined[cmp.COL_PRED_A] == joined[cmp.COL_TRUE])).sum())
+        right_b = int(((joined[cmp.COL_PRED_B] == joined[cmp.COL_TRUE])).sum())
+        labels = sorted(set(joined[cmp.COL_TRUE].dropna()) | set(joined[cmp.COL_PRED_A].dropna())
+                        | set(joined[cmp.COL_PRED_B].dropna()), key=str)
+        out = _context(entry, "compare")
+        if where:
+            out["warnings"].append(f"Restricted to the {n:,} common crops where {where}.")
+        diff_common = cmp.compare_experiments(state, baseline, candidate)
+        if diff_common.n_baseline_only or diff_common.n_candidate_only:
+            out["warnings"].append(
+                f"The two experiments do not cover the same crops: {diff_common.n_baseline_only:,} only in "
+                f"{baseline!r}, {diff_common.n_candidate_only:,} only in {candidate!r}. Everything here is on "
+                f"the {diff_common.n_common:,} common ones.")
+
+        def wilson(k):
+            low, high = sl.wilson_interval(k, n)
+            return {"value": k / n if n else None, "wilson_low": low, "wilson_high": high}
+
+        acc_delta = {"value": (right_b - right_a) / n if n else None, "fixes": fixes, "regressions": regressions,
+                     "mcnemar_p": un.mcnemar_p(fixes, regressions)}
+        deltas = {}
+        if significance and n:
+            clusters = None
+            if cluster_column:
+                frame = state.dataset.df.set_index(cols.uuid_col)
+                if cluster_column not in frame:
+                    raise ValueError(f"No column {cluster_column!r} in the dataset.")
+                clusters = frame[cluster_column].reindex(joined[cols.uuid_col]).to_numpy()
+            paired = un.paired_bootstrap(joined[cmp.COL_TRUE].to_numpy(), joined[cmp.COL_PRED_A].to_numpy(),
+                                         joined[cmp.COL_PRED_B].to_numpy(), labels, resamples, clusters=clusters)
+            acc_delta["paired_bootstrap_95"] = [paired[un.M_ACCURACY]["low"], paired[un.M_ACCURACY]["high"]]
+            deltas = {m: {"value": v["value"], "low": v["low"], "high": v["high"],
+                          "p_not_positive": v["p_not_positive"], "baseline": v["baseline"],
+                          "candidate": v["candidate"]}
+                      for m, v in paired.items() if m != un.M_ACCURACY}
+        # AP on the common rows, per experiment (a point value: no interval).
+        common = set(joined[cols.uuid_col].astype(str))
+        ap = {}
+        for role, name in (("baseline", baseline), ("candidate", candidate)):
+            exp = state.experiments[name]
+            frame = state.merged(name)
+            frame = frame[frame[cols.uuid_col].astype(str).isin(common)]
+            ap[role] = compute_metrics(name, frame, cols.label_col, exp.score_cols, exp.class_labels)
+        deltas["macro_avg_precision"] = {"value": ap["candidate"].macro_avg_precision - ap["baseline"].macro_avg_precision,
+                                         "baseline": ap["baseline"].macro_avg_precision,
+                                         "candidate": ap["candidate"].macro_avg_precision,
+                                         "note": "point value on the common crops; no interval"}
+        ap_b = ap["baseline"].per_class.set_index("label")["average_precision"]
+        ap_c = ap["candidate"].per_class.set_index("label")["average_precision"]
+
+        per_class = cmp.per_class_change(joined, labels)
+        per_class["churn"] = per_class["fixes"] + per_class["regressions"]
+        per_class = per_class[per_class["churn"] > 0]
+        key = {"churn": per_class["churn"], "net": per_class["net"].abs(),
+               "regressions": per_class["regressions"], "fixes": per_class["fixes"]}[sort]
+        per_class = per_class.loc[key.sort_values(ascending=False, kind="stable").index]
+        # Noise across runs: the spread of macro F1 over an experiment group's members.
+        floor = None
+        values = {}
+        for name in state.experiments:
+            m = _metrics(entry, name)
+            values[name] = {k: getattr(m, k) for k in un.COUNT_METRICS}
+        spread = [s for s in un.replicate_spread(values, state.groups)
+                  if baseline in s["members"] or candidate in s["members"]]
+        if spread:
+            floor = {s["group"]: {"n_replicates": len(s["members"]),
+                                  **{m: v["sd"] for m, v in s["metrics"].items()}} for s in spread}
+        sd_f1 = max((v.get(un.M_MACRO_F1, 0.0) for v in (floor or {}).values()), default=0.0)
+        rows = []
+        page = per_class.iloc[int(offset): int(offset) + _top(top)]
+        for r in page.itertuples():
+            item = {"label": r.label, "support": int(r.support), "fixes": int(r.fixes),
+                    "regressions": int(r.regressions), "net": int(r.net), "churn": int(r.churn),
+                    "mcnemar_p": un.mcnemar_p(int(r.fixes), int(r.regressions))}
+            if r.label in ap_b.index and r.label in ap_c.index:
+                item["ap_delta"] = float(ap_c[r.label] - ap_b[r.label])
+            rows.append(item)
+        moved = joined[joined[cmp.COL_PRED_A] != joined[cmp.COL_PRED_B]]
+        pairs = (moved.groupby([cmp.COL_TRUE, cmp.COL_PRED_A, cmp.COL_PRED_B]).size()
+                 .sort_values(ascending=False).head(_top(top)))
+        moved_pairs = [{"true": t, "from": a, "to": b, "n": int(c)} for (t, a, b), c in pairs.items()]
+        moved_in = moved.groupby([cmp.COL_TRUE, cmp.COL_PRED_B]).size()
+        moved_out = moved.groupby([cmp.COL_TRUE, cmp.COL_PRED_A]).size()
+        cells = (pd.DataFrame({"moved_in": moved_in, "moved_out": moved_out}).fillna(0).astype(int))
+        cells["gross"] = cells["moved_in"] + cells["moved_out"]
+        cells = cells.sort_values("gross", ascending=False).head(_top(top))
+        moved_cells = [{"true": t, "predicted": p, "moved_in": int(r.moved_in), "moved_out": int(r.moved_out),
+                        "net": int(r.moved_in - r.moved_out)} for (t, p), r in cells.iterrows()]
+        # The verdict, on macro F1 when the paired bootstrap ran, else accuracy (McNemar).
+        if deltas.get(un.M_MACRO_F1, {}).get("low") is not None and significance:
+            d = deltas[un.M_MACRO_F1]
+            excludes_zero = d["low"] > 0 or d["high"] < 0
+            value = d["value"]
+        else:
+            excludes_zero = acc_delta["mcnemar_p"] < 0.05
+            value = acc_delta["value"] or 0.0
+        if not excludes_zero:
+            verdict = VERDICT_WITHIN_NOISE
+        elif floor is None:
+            verdict = VERDICT_SAMPLING_ONLY
+        elif abs(value) < 2 * sd_f1:
+            verdict = VERDICT_BELOW_FLOOR
+        else:
+            verdict = VERDICT_RESOLVED
+        for name in (baseline, candidate):
+            if state.experiments[name].decision_rule:
+                out["warnings"].append(f"{name!r} is read with its decision rule applied.")
+        out.update(
+            baseline=baseline, candidate=candidate, n_common=n,
+            baseline_accuracy=wilson(right_a), candidate_accuracy=wilson(right_b),
+            accuracy_delta=acc_delta, deltas=deltas,
+            per_class_change=rows, n_classes_changed=len(per_class), sorted_by=sort, offset=int(offset),
+            next_offset=int(offset) + len(rows) if int(offset) + len(rows) < len(per_class) else None,
+            moved_pairs=moved_pairs, moved_cells=moved_cells, n_prediction_changed=int(len(moved)),
+            noise_floor=floor, verdict=verdict,
+            verdict_means={
+                VERDICT_WITHIN_NOISE: "the paired interval of the change includes 0: these rows cannot tell the two apart",
+                VERDICT_SAMPLING_ONLY: "beyond the sampling noise of these rows; no repeated runs to measure the training noise",
+                VERDICT_BELOW_FLOOR: "beyond the sampling noise, but smaller than twice the spread across repeated runs",
+                VERDICT_RESOLVED: "beyond both the sampling noise and the spread across repeated runs",
+            }[verdict],
+        )
+        return _clean(out)
+
+
+# ---- notes of the whole library (core/wiki.py) ---------------------------------------
+
+def list_notes(query: str = "", top: int = MAX_TOP) -> dict:
+    """The library's pages and every workspace's notes: key, title, kind,
+    last change, size; filtered by words of `query`."""
+    from lookin.core import wiki
+
+    notes = wiki.list_pages() + wiki.list_workspace_notes(with_empty=False)
+    words = query.lower().split()
+    if words:
+        notes = [n for n in notes if all(w in f"{n.title} {n.id} {n.text or ''}".lower() for w in words)]
+    rows = [{"key": n.key, "kind": "library page" if n.kind == wiki.KIND_PAGE else "workspace notes",
+             "title": n.title, "modified": datetime.fromtimestamp(n.modified, timezone.utc).isoformat(timespec="seconds")
+             if n.modified else None, "characters": len(n.text or "")} for n in notes[:_top(top)]]
+    return _clean({"notes": rows, "n_notes": len(notes),
+                   "how_to_refer": "In a note, [[ws:<workspace id or name>]] or [[page:<page id>]] links to another "
+                                   "note; the same with ! in front, alone on its line, includes it.",
+                   "open_url": links.link(), "warnings": []})
+
+
+def read_note(key: str, expand: bool = True) -> dict:
+    """One note by its key ("page:<id>" or "ws:<workspace id or name>"):
+    its Markdown (with its inclusions written out when `expand`), the
+    notes it points at and the ones pointing at it."""
+    from lookin.core import wiki
+
+    kind, _, ref = str(key).partition(":")
+    if kind not in wiki.KINDS:
+        raise ValueError("key must be 'page:<page id>' or 'ws:<workspace id or name>'.")
+    note = wiki.resolve(kind, ref)
+    if note is None:
+        raise ValueError(f"No note {key!r}. list_notes lists them.")
+    text = note.text or ""
+    return _clean({
+        "key": note.key, "title": note.title, "exists": note.text is not None,
+        "markdown": wiki.expanded_markdown(text, _seen=(note.key,)) if expand else text,
+        "references": [{"key": f"{k}:{r}", "included": inc} for k, r, inc in wiki.references(text)],
+        "pointed_at_by": [{"key": n.key, "title": n.title, "included": inc} for n, inc in wiki.backlinks(note.key)],
+        "open_url": links.link(note.id, tab="notes") if kind == wiki.KIND_WORKSPACE else links.link(),
+        "warnings": [],
     })

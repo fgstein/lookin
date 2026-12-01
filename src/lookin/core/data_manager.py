@@ -776,6 +776,12 @@ class AppState:
     # that no longer parses), or "" when it is. A filter that fails is
     # never applied in part: the whole dataset is shown, and this says so.
     dataset_filter_error: str = ""
+    # The workspace's decision-rule method (core/decision_rule.py
+    # normalize_method; {} for the default one) and whether it is fitted and
+    # applied to every experiment as it loads. Saved with the workspace
+    # (Mount.decision_method, Mount.decision_auto).
+    decision_method: dict = field(default_factory=dict)
+    decision_auto: bool = False
     _merged_cache_name: Optional[str] = field(default=None, repr=False, compare=False)
     _merged_cache_df: Optional[pd.DataFrame] = field(default=None, repr=False, compare=False)
     # (use_reviewed_labels, review revision) at the time the cache was

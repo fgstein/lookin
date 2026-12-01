@@ -921,3 +921,92 @@ def revert_decision_rule(workspace_id: str, experiment: str) -> dict:
         return _workspace_out(fresh, experiment=experiment, reverted=False,
                               note="No decision rule was applied to this experiment: nothing changed.")
     return _workspace_out(fresh, experiment=experiment, reverted=True)
+
+
+def apply_decision_method(workspace_id: str, experiments: list | None = None, objective: str = "macro_f1",
+                          excluded: list | None = None, locked: list | None = None,
+                          max_abs_bias: float | None = None, tune_on: str = "val", split_column: str = "",
+                          split_value: str = "val", on_load: bool | None = None) -> dict:
+    """The Decision Rule tab's "Fit and apply" on several experiments: the
+    same method fitted on each one's own tuning rows -- biases of each
+    one's own -- and applied; the method becomes the workspace's, and
+    `on_load` sets the Sources tab's "Decision rule on every experiment"."""
+    from lookin.core import decision_rule as dr
+
+    method = dr.normalize_method({"tune_on": tune_on, "split_column": split_column, "split_value": split_value,
+                                  "objective": objective, "excluded": excluded or [], "locked": locked or [],
+                                  "max_abs_bias": max_abs_bias})
+    if objective != method["objective"] or tune_on != method["tune_on"]:
+        raise ValueError(f"objective must be one of {', '.join(dict(dr.OBJECTIVES))} and tune_on one of "
+                         f"{', '.join(dr.POOL_KEYS)}.")
+    workspace = find_workspace(workspace_id)
+    applied, problems = {}, {}
+    with tools._lock:
+        entry = tools._entry(workspace.id)
+        state = entry.loaded.state
+        names = ([tools._experiment_name(entry, n) for n in experiments] if experiments is not None
+                 else list(state.experiments))
+        for name in names:
+            try:
+                fit = dr.fit_method(state, name, method)
+                exp = state.experiments[name]
+                dr.check_record(fit.record, exp.score_cols, fit.setup.eval_frame[exp.score_cols].to_numpy())
+                applied[name] = fit.record
+            except (ValueError, KeyError) as ex:
+                problems[name] = str(ex)
+
+    def change(fresh: lib.Workspace) -> bool:
+        for e in fresh.mount.experiments:
+            if e.name in applied:
+                e.decision_rule = dr.record_to_text(applied[e.name])
+        fresh.mount.decision_method = method
+        if on_load is not None:
+            fresh.mount.decision_auto = bool(on_load)
+        return True
+
+    fresh = _update(workspace, change)
+    out = _workspace_out(fresh, method=method, method_described=dr.describe_method(method),
+                         applied={n: {"objective_on_tuning_rows": {"all_biases_zero": r["objective_before"],
+                                                                   "fitted": r["objective_after"]},
+                                      "tuning_rows": r["n_rows"]} for n, r in applied.items()},
+                         not_applied=problems or None, on_load=bool(fresh.mount.decision_auto))
+    out["open_url"] = links.link(fresh.id, tab="decision")
+    if method["tune_on"] == dr.POOL_TEST:
+        out["warning"] = ("Tuned on the evaluated rows: every number about these experiments is now measured on the "
+                          "rows the rules were fitted to, and is optimistic.")
+    return out
+
+
+def write_note(key: str, text: str, mode: str = "append", title: str = "") -> dict:
+    """Write a note of the library (core/wiki.py): a workspace's notes
+    ("ws:<id or name>"), a library page ("page:<id>"), or -- key "page:" with
+    a title -- a new page."""
+    from lookin.core import wiki
+
+    if mode not in NOTES_MODES:
+        raise ValueError(f"mode must be one of {', '.join(NOTES_MODES)}; got {mode!r}.")
+    kind, _, ref = str(key).partition(":")
+    if kind not in wiki.KINDS:
+        raise ValueError("key must be 'page:<page id>', 'page:' with a title for a new page, or "
+                         "'ws:<workspace id or name>'.")
+    if kind == wiki.KIND_WORKSPACE:
+        workspace = wiki.find_workspace(ref)
+        if workspace is None:
+            raise ValueError(f"No workspace {ref!r}.")
+        return write_notes(workspace.id, text, mode)
+    if not ref.strip():
+        if not title.strip():
+            raise ValueError("A new page needs a title.")
+        page = wiki.create_page(title, text or "")
+        return tools._clean({"key": page.key, "title": page.title, "created": True, "open_url": links.link(),
+                             "warnings": []})
+    current = wiki.read_page(ref.strip())
+    if current is None:
+        raise ValueError(f"No page {ref!r}: write to 'page:' with a title to create one.")
+    if mode == "append":
+        text = (current.text or "").rstrip() + "\n\n" + (text or "").strip() + "\n"
+    elif not (text or "").strip():
+        raise ValueError("Refusing to replace a page with nothing. Write some text, or append instead.")
+    page = wiki.write_page(current.id, text)
+    return tools._clean({"key": page.key, "title": page.title, "created": False, "mode": mode,
+                         "open_url": links.link(), "warnings": []})
