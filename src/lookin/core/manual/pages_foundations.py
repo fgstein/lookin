@@ -395,4 +395,87 @@ PAGES = (
         see_also=("slice-breakdown", "accuracy", "fixes-regressions"),
         keywords=("confidence interval", "wilson", "error bar", "uncertainty", "sample size", "noise"),
     ),
+    ManualPage(
+        id="bootstrap-uncertainty",
+        title="Uncertainty: the bootstrap, and where the noise comes from",
+        summary=(
+            "Any metric measured on N crops would come out differently on another N crops from the same "
+            "distribution. The Uncertainty section of the Metrics tab estimates how differently by "
+            "resampling the evaluated rows, gives each metric a 95% interval, and splits the noise "
+            "between classes, crops and values of a column -- what to look at to make it smaller."
+        ),
+        shown_in="Metrics tab (Uncertainty), MCP get_metric_uncertainty and compare_experiments",
+        blocks=(
+            Heading("The bootstrap"),
+            Para(
+                "Draw N rows *with replacement* from the N evaluated ones, compute the metric, repeat B "
+                "times (Efron, 1979). The spread of the B values estimates the sampling spread of the "
+                "metric; their 2.5th and 97.5th percentiles are a 95% interval -- the percentile interval "
+                "(Efron and Tibshirani, *An Introduction to the Bootstrap*, 1993). It needs no formula per "
+                "metric, which is why it is used here for macro F1, MCC or AP, where the Wilson interval "
+                "(a proportion) or DeLong's (an AUC) do not apply."
+            ),
+            Equation(
+                r"\hat{\theta}^{*b} = \theta\left(x_{i_1^b}, \ldots, x_{i_N^b}\right), \quad i_j^b \sim \mathcal{U}\{1..N\}",
+                where=(
+                    (r"\theta", "the metric, computed on a set of rows"),
+                    (r"b = 1..B", "the resample"),
+                ),
+                note="The interval is the 2.5th and 97.5th percentiles of the B values.",
+            ),
+            Para(
+                "200 resamples give a stable 95% interval to about a tenth of its width; 1000 make it "
+                "smoother. AP and ROC-AUC sort every score column on every resample, so they are left out "
+                "unless asked for."
+            ),
+            Heading("Rows that are not independent"),
+            Para(
+                "The bootstrap assumes the rows are independent draws. Crops of one image, one sequence "
+                "or one site are not: they succeed and fail together, and resampling them one by one "
+                "makes the interval too narrow. *Resample whole groups of* a column draws whole groups "
+                "instead -- the cluster (block) bootstrap (Davison and Hinkley, *Bootstrap Methods and "
+                "their Application*, 1997). The design effect, the ratio of the two variances, says by "
+                "how much the row-by-row interval was overstating the precision: 4 means the evaluation "
+                "set is worth a quarter of its rows."
+            ),
+            Heading("Where the noise comes from"),
+            Bullets((
+                "Classes: macro F1 is the mean of the per-class F1s, so its variance is the sum, over the "
+                "classes, of each class's covariance with it. Each class's share is that covariance over "
+                "the variance; the shares add up to 100%. A rare class, whose F1 rests on a handful of "
+                "crops, usually leads -- more crops of it is the cheapest way to a steadier number.",
+                "Crops: the effect of one crop is the metric with it minus the metric without it (the "
+                "jackknife influence, Quenouille 1949), computed exactly from the counts for every crop. "
+                "The crops with the largest effect are the errors and successes of the smallest classes: "
+                "if one of them is mislabelled, the metric is off by that much -- they are the first labels "
+                "worth checking.",
+                "A column: the rows of one value are resampled while every other row stays put; the "
+                "variance that leaves is that value's part. A value holding few rows with many errors can "
+                "carry a large part of the variance.",
+                "Runs: the experiments of one experiment group are read as runs of one recipe (another "
+                "seed, another data order). Their spread is the training noise, which no resampling of the "
+                "test rows measures (Bouthillier et al., *Accounting for Variance in Machine Learning "
+                "Benchmarks*, MLSys 2021). Two models are told apart only by a difference larger than both.",
+            )),
+            Heading("Comparing two experiments"),
+            Para(
+                "Two experiments scored on the same crops are compared by resampling the rows once for "
+                "both -- the paired bootstrap (Koehn, 2004; Berg-Kirkpatrick et al., 2012) -- so that what "
+                "both get right or wrong together cancels; the interval of the difference is much narrower "
+                "than the two separate ones suggest. For accuracy, the exact McNemar test on the fixes and "
+                "regressions (a binomial test on the crops the two disagree on) says the same thing with "
+                "no resampling."
+            ),
+            Callout(CALLOUT_PITFALL, "Overlapping intervals are not the test", (
+                Para(
+                    "Two separate intervals that overlap do not mean two experiments are indistinguishable "
+                    "when they were scored on the same crops: their errors are correlated. Use the paired "
+                    "interval (compare_experiments) or the Compare tab's fixes and regressions."
+                ),
+            )),
+        ),
+        see_also=("rates-and-uncertainty", "fixes-regressions", "experiment-groups", "f1"),
+        keywords=("bootstrap", "confidence interval", "variance", "noise", "resampling", "jackknife",
+                  "influence", "cluster", "design effect", "mcnemar", "seed"),
+    ),
 )

@@ -43,6 +43,7 @@ from lookin.web.views.common import (
 from lookin.web.views.files import FileBrowserDialog
 from lookin.web.views.media import fig_html
 from lookin.web.views.slice_panel import SlicePanel
+from lookin.web.views.uncertainty_panel import UncertaintyPanel
 from lookin.web.views.widgets import (
     ClassFocus, GroupActions, class_select, experiment_dot, group_color_menu, groups_switch, rule_tag,
 )
@@ -121,6 +122,7 @@ class MetricsView(GroupActions, RebuildView):
         self._many_classes = False
         self._render_inputs = None
         self.slice_panel = SlicePanel(self, session)
+        self.unc_panel = UncertaintyPanel(self, session)
         # What the last render pass produced, drawn by render().
         self.out = {"warnings": {}, "summary": "", "perclass": "", "curves": "", "confusion": "", "message": ""}
         self.built = False
@@ -724,6 +726,8 @@ class MetricsView(GroupActions, RebuildView):
             progress = f'<div class="mx-progress"><div>{progress}</div></div>'
         parts.append(progress)
         parts.append(out.get("summary", ""))
+        if out.get("summary"):
+            parts.append(self.unc_panel.render())
         parts.append(self.class_focus.render())
         if out.get("confusion"):
             n_matrices = len(self._selected_names())
@@ -922,6 +926,7 @@ class MetricsView(GroupActions, RebuildView):
         self._overlap_cache.clear()
         self._overview_cache.clear()
         self.slice_panel.invalidate()
+        self.unc_panel.invalidate()
         self.built = True
         self.set_progress("Computing metrics...")
         self.rebuild(self._refresh_now)
@@ -938,6 +943,9 @@ class MetricsView(GroupActions, RebuildView):
     def on_slice(self, op: str = "", **args):
         self.slice_panel.handle(op, args)
 
+    def on_unc(self, op: str = "", **args):
+        self.unc_panel.handle(op, args)
+
     def rename_experiment(self, old_name: str, new_name: str) -> None:
         self._metrics_cache.pop(old_name + PLAIN_SUFFIX, None)
         for key in [k for k in self._curves_cache if k[0] == old_name + PLAIN_SUFFIX]:
@@ -951,6 +959,7 @@ class MetricsView(GroupActions, RebuildView):
         for key in [k for k in self._curves_cache if k[0] == old_name]:
             self._curves_cache[(new_name, key[1])] = self._curves_cache.pop(key)
         self.slice_panel.rename_experiment(old_name, new_name)
+        self.unc_panel.rename_experiment(old_name, new_name)
         if old_name in self.checked:
             self.checked[new_name] = self.checked.pop(old_name)
         self._sync_checks()

@@ -553,6 +553,37 @@ def slice_chart(ordered_values: list, reports: dict, metric: str, metric_label: 
     return fig, notes
 
 
+# ---- uncertainty -----------------------------------------------------------
+
+def metric_intervals(intervals_by_name: dict, metric_label: str, colors: dict,
+                     names: dict | None = None, row_intervals_by_name: dict | None = None):
+    """A forest plot: one row per experiment, its value as a dot and its
+    bootstrap interval as a bar (core/uncertainty.py). `intervals_by_name`
+    maps an experiment to an uncertainty.Interval; with
+    `row_intervals_by_name` (a cluster bootstrap), the row-by-row interval
+    is drawn thin under the clustered one. Two experiments whose bars
+    overlap widely are not told apart by these rows."""
+    items = list(intervals_by_name.items())
+    fig, ax = subplots(figsize=(7.5, max(1.6, 0.42 * len(items) + 1.1)))
+    y = np.arange(len(items))[::-1]
+    for yy, (name, iv) in zip(y, items):
+        color = colors.get(name)
+        if row_intervals_by_name and name in row_intervals_by_name:
+            r = row_intervals_by_name[name]
+            if r.low == r.low:
+                ax.plot([r.low, r.high], [yy - 0.18, yy - 0.18], color=color, linewidth=1.2, alpha=0.5)
+        if iv.low == iv.low:
+            ax.plot([iv.low, iv.high], [yy, yy], color=color, linewidth=3.2, solid_capstyle="round")
+        ax.plot([iv.value], [yy], marker="o", markersize=7, color=color, markeredgecolor="white")
+    ax.set_yticks(y)
+    ax.set_yticklabels([short_name(_name_in_legend(name, names)) for name, _ in items], fontsize=9)
+    ax.set_xlabel(metric_label)
+    ax.set_title(f"{metric_label}: value and 95% bootstrap interval")
+    style_axes(ax, y=GRID_NONE)
+    fig.tight_layout()
+    return fig
+
+
 # ---- embeddings -----------------------------------------------------------
 
 def projection_scatter(coords, groups, title: str, colors_by_group: dict | None = None,
