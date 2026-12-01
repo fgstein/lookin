@@ -719,15 +719,18 @@ class ConfidenceView(RebuildView):
         for _, r in rows.head(shown).iterrows():
             uuid = str(r[cols.uuid_col]) if cols.uuid_col else ""
             ok = bool(r["correct"])
+            confidence = f'<td class="num">{_fmt(r["predicted_score"])}</td>' if self.rk_score_of else ""
             body_rows.append(
                 f'<tr><td class="num">{int(r[cr.RANK_POSITION_COL])}</td>'
                 f'<td class="mono small">{h.e(uuid)}</td><td>{h.e(str(r[cols.label_col]))}</td>'
                 f'<td class="{"" if ok else "c-err"}">{h.e(str(r["predicted_label"]))}</td>'
-                f'<td class="num">{_fmt(r[cr.RANK_COL])}</td><td class="num">{_fmt(r["predicted_score"])}</td>'
+                f'<td class="num">{_fmt(r[cr.RANK_COL])}</td>'
+                f'{confidence}'
                 f'<td>{h.button(icon_name="image", small=True, kind="ghost", act_attr=self.a("rk_view", start=int(r[cr.RANK_POSITION_COL]) - 1), title="Open the carousel at this crop")}</td></tr>')
         table = ('<div class="tbl-wrap"><table class="tbl compact"><thead><tr><th class="num">#</th><th>uuid</th>'
                  f'<th>True</th><th>Predicted</th><th class="num">{h.e(what.capitalize())}</th>'
-                 f'<th class="num">Confidence</th><th></th></tr></thead><tbody>{"".join(body_rows)}</tbody></table></div>')
+                 f'{"<th class=num>Confidence</th>" if self.rk_score_of else ""}<th></th></tr></thead>'
+                 f'<tbody>{"".join(body_rows)}</tbody></table></div>')
         summary = (f'<div class="row-wrap"><span class="small muted">{len(rows):,} matching crop(s), '
                    f'{min(shown, len(rows)):,} shown</span>{actions}</div>')
         return h.section("Ranked by score", controls + summary + (table if len(rows) else h.empty("No crop matches.")),

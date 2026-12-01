@@ -59,6 +59,19 @@ dataset's validation rows and scored on the evaluated ones; apply_decision_rule 
 the experiment that way everywhere, revert_decision_rule undoes it. While one is applied, every answer
 about that experiment says so in its warnings.
 
+apply_decision_method fits one method to several experiments at once (each on its own rows) and can make the
+workspace fit it to every experiment as it loads; get_metrics(decision_rules='both') shows every experiment
+with and without its rule. evaluate answers "what if" -- other biases, a subset of crops, reviewed labels --
+without changing the workspace.
+
+Is a difference real? get_metric_uncertainty gives bootstrap intervals and says where the noise comes from
+(classes, crops, a column, repeated runs); compare_experiments gives the paired interval of a change and a
+verdict. For anything Lookin does not compute, export_predictions writes every crop with its scores as a CSV
+(export_embeddings the embeddings). Long lists page with offset / next_offset.
+
+Notes: list_notes, read_note and write_note reach every workspace's notes and the library pages common to
+all of them, without opening a workspace.
+
 Datasets on their own: the CSVs of the team's shared dataset folders, whether or not a workspace uses
 them. list_datasets, then get_dataset (file, the MLflow run it came from, derivatives) and
 get_dataset_stats (sources, splits, checks, and per mapping -- a label column; a dataset can have
@@ -97,6 +110,14 @@ Dest = Annotated[str, Field(description=(
     "Optional path (a file or a folder) on the machine running Lookin. Omit to write into Lookin's "
     "exports folder, which the answer's url downloads from."))]
 Confirm = Annotated[str, Field(description="The same id again, to confirm the deletion.")]
+Offset = Annotated[int, Field(description=(
+    "Skip this many rows first, to page through a long list: pass the previous answer's next_offset."), ge=0)]
+OneOrMany = Annotated[str, Field(description=(
+    "One experiment. Leave empty and use `experiments` to get several in one answer."))]
+DecisionRules = Annotated[str, Field(description=(
+    "How an experiment with a decision rule applied is read: 'applied' (as every tab reads it), 'plain' (its "
+    "scores as in its results CSV, plain argmax) or 'both' (one row each). No effect on an experiment without "
+    "a rule."))]
 
 # Set by build_server(read_only=True): the picture tools then refuse save_to.
 _read_only = False
@@ -177,19 +198,21 @@ def get_column_stats(
     return _run(agent_tools.get_column_stats, workspace_id, column, top)
 
 
-def get_metrics(workspace_id: WorkspaceId, experiments: Experiments = None) -> str:
+def get_metrics(workspace_id: WorkspaceId, experiments: Experiments = None,
+                decision_rules: DecisionRules = "applied") -> str:
     """Summary metrics of each experiment of a workspace, one row per experiment: accuracy,
     balanced accuracy, macro and weighted F1, MCC, Cohen's kappa, ROC AUC, average precision and
     F1-max (each macro and weighted), log loss, Brier score, ECE and MCE. F1-max is the best F1 a
     per-class threshold on that class's own score could reach (one-vs-rest), whereas F1 is measured
     on the argmax prediction. Use it to find the best experiment.
     The first call on a workspace loads its CSVs and can take a while."""
-    return _run(agent_tools.get_metrics, workspace_id, experiments)
+    return _run(agent_tools.get_metrics, workspace_id, experiments, decision_rules)
 
 
 def get_per_class(
     workspace_id: WorkspaceId,
-    experiment: ExperimentName,
+    experiment: OneOrMany = "",
+    experiments: Experiments = None,
     sort_by: Annotated[str, Field(description="Column to sort by: one of " + ", ".join(
         agent_tools.PER_CLASS_COLUMNS) + ".")] = "f1",
     ascending: Annotated[bool, Field(
@@ -200,15 +223,20 @@ def get_per_class(
     average precision and F1-max for each class. Precision, recall and F1 are those of the argmax
     prediction; ROC AUC, average precision and F1-max rank the rows by the class's own score column
     alone (one-vs-rest), F1-max being the highest F1 over every threshold on that score -- the top of
-    the class's precision-recall curve. By default the classes with the lowest F1 come first."""
-    return _run(agent_tools.get_per_class, workspace_id, experiment, sort_by, ascending, top)
+    the class's precision-recall curve. By default the classes with the lowest F1 come first.
+    With `experiments` (or no experiment at all), every one of them in one answer, under "results"."""
+    return _run(agent_tools.for_experiments, agent_tools.get_per_class, workspace_id, experiment, experiments,
+                sort_by=sort_by, ascending=ascending, top=top)
 
 
-def get_confusions(workspace_id: WorkspaceId, experiment: ExperimentName, top: Top = agent_tools.DEFAULT_TOP) -> str:
+def get_confusions(workspace_id: WorkspaceId, experiment: OneOrMany = "", experiments: Experiments = None,
+                   top: Top = agent_tools.DEFAULT_TOP) -> str:
     """The most frequent mistakes of one experiment: (true label -> predicted label) pairs with
     their count and the share of the true class they represent, most frequent first. This is the
-    confusion matrix without its diagonal, reduced to its largest cells."""
-    return _run(agent_tools.get_confusions, workspace_id, experiment, top)
+    confusion matrix without its diagonal, reduced to its largest cells. With `experiments` (or no
+    experiment at all), every one of them in one answer, under "results"."""
+    return _run(agent_tools.for_experiments, agent_tools.get_confusions, workspace_id, experiment, experiments,
+                top=top)
 
 
 def compare_experiments(
@@ -216,11 +244,31 @@ def compare_experiments(
     baseline: Annotated[str, Field(description="Name of the reference experiment.")],
     candidate: Annotated[str, Field(description="Name of the experiment compared against the baseline.")],
     top: Top = agent_tools.DEFAULT_TOP,
+    offset: Offset = 0,
+    where: Where = "",
+    significance: Annotated[bool, Field(description=(
+        "Also resample the common crops (paired bootstrap) for an interval on the change of every metric."))] = True,
+    resamples: Annotated[int, Field(description="Bootstrap resamples.", ge=20, le=5000)] = 200,
+    cluster_column: Annotated[str, Field(description=(
+        "Optional dataset column whose rows are not independent (an image, a sequence, a site): resample whole "
+        "groups of it, which widens the intervals honestly."))] = "",
+    sort: Annotated[str, Field(description=(
+        "Order of per_class_change: churn (fixes + regressions, default: a class with 50 fixed and 50 broken "
+        "has net 0 but changed most), net (|fixes - regressions|), regressions or fixes."))] = "churn",
 ) -> str:
-    """Compare two experiments of the same workspace crop by crop: how many crops the candidate
-    fixed (baseline wrong, candidate right) and broke (baseline right, candidate wrong), both
-    accuracies on their common crops, and the classes that changed most."""
-    return _run(agent_tools.compare_experiments, workspace_id, baseline, candidate, top)
+    """Compare two experiments of the same workspace crop by crop, on their common crops, and say whether the
+    difference is real. Returns: both accuracies with 95% Wilson intervals; accuracy_delta with the fixes
+    (baseline wrong, candidate right), regressions (the reverse), the exact McNemar p-value and a paired
+    bootstrap interval; deltas of macro F1, weighted F1, balanced accuracy and MCC, each with its paired
+    bootstrap interval and p_not_positive (share of resamples where the candidate is not better), and of
+    macro AP (point value); per_class_change (fixes, regressions, net, churn, McNemar p, AP change);
+    moved_pairs (true class, baseline's prediction -> candidate's, count) and moved_cells (crops moved into and
+    out of each confusion cell -- a cell gaining 12 and losing 12 reads 0 in a plain difference);
+    noise_floor (the spread of each metric across the runs of an experiment group holding either one, when
+    such repeated runs exist); and a verdict: within_sampling_noise, resolved_sampling_only,
+    below_noise_floor or resolved (verdict_means explains it). `where` restricts to a subset of crops."""
+    return _run(agent_tools.compare_experiments_detailed, workspace_id, baseline, candidate, top, offset, where,
+                significance, resamples, cluster_column, sort)
 
 
 def get_slices(
@@ -238,12 +286,13 @@ def get_slices(
                                    "first.", ge=0)] = 30,
     sort: Annotated[str, Field(description="worst (worst metric first), value (column order) or size.")] = "worst",
     top: Top = agent_tools.DEFAULT_TOP,
+    offset: Offset = 0,
 ) -> str:
     """Score every experiment again on each slice of a dataset column: "94% overall, except 61% on
     this sensor". Each slice has its row count, number of classes and, for accuracy, a 95% Wilson
     interval -- a low number on a handful of rows is noise, say so when reporting it."""
     return _run(agent_tools.get_slices, workspace_id, column, experiments, metric, class_label, binning, bins,
-                min_rows, sort, top)
+                min_rows, sort, top, offset)
 
 
 def get_calibration(
@@ -310,10 +359,11 @@ def tune_decision_rule(
                 max_abs_bias, tune_on, split_column, split_value, top)
 
 
-def get_confidence(workspace_id: WorkspaceId, experiment: ExperimentName) -> str:
+def get_confidence(workspace_id: WorkspaceId, experiment: OneOrMany = "", experiments: Experiments = None) -> str:
     """Margin (top score minus second score) and normalised entropy of one experiment's predictions,
-    for the right and the wrong ones apart: does the model hesitate where it errs?"""
-    return _run(agent_tools.get_confidence, workspace_id, experiment)
+    for the right and the wrong ones apart: does the model hesitate where it errs? With `experiments`
+    (or no experiment at all), every one of them in one answer, under "results"."""
+    return _run(agent_tools.for_experiments, agent_tools.get_confidence, workspace_id, experiment, experiments)
 
 
 def get_examples(
@@ -326,13 +376,18 @@ def get_examples(
     where: Where = "",
     sort: Annotated[str, Field(description="most_confident, least_confident or dataset_order.")] = "most_confident",
     limit: Top = agent_tools.DEFAULT_TOP,
+    offset: Offset = 0,
+    score_of: Annotated[str | None, Field(description=(
+        "Rank by this class's own score instead of the confidence (the predicted class's score): e.g. the crops "
+        "that look most like 'truck', whatever they were predicted as. Needs an experiment."))] = None,
 ) -> str:
     """Individual crops: uuid, label, prediction, confidence, crop path, a few metadata columns and a
     link that opens the crop in Lookin. By default an experiment's errors, most confident first -- a
     confident error is often a labelling mistake. Combine true_label and predicted_label to look inside
-    one cell of the confusion matrix."""
+    one cell of the confusion matrix; set errors_only=False for every crop (e.g. the most confident cars:
+    true_label='car', predicted_label='car'). Page on with next_offset; export_predictions writes them all."""
     return _run(agent_tools.get_examples, workspace_id, experiment, true_label, predicted_label, errors_only,
-                where, sort, limit)
+                where, sort, limit, offset, score_of)
 
 
 def find_cleaning_candidates(
@@ -349,12 +404,13 @@ def find_cleaning_candidates(
     class_label: Annotated[str | None, Field(description="Only candidates of this class.")] = None,
     match: Annotated[str, Field(description="label (the crop is annotated class_label) or suggestion "
                                 "(the evidence suggests class_label).")] = "label",
+    offset: Offset = 0,
 ) -> str:
     """Crops whose annotation deserves a second look, most suspicious first, each with what the
     evidence suggests instead -- the Cleaning tab's search. Decide on them with
     record_review_decisions."""
     return _run(agent_tools.find_cleaning_candidates, workspace_id, source, experiment, limit, min_margin,
-                min_agreeing, class_label, match)
+                min_agreeing, class_label, match, offset)
 
 
 def find_similar(
@@ -1107,6 +1163,152 @@ def get_dataset_rows(
     return _run(dataset_tools.get_dataset_rows, dataset, label, mapping, source, split, limit)
 
 
+def evaluate(
+    workspace_id: WorkspaceId,
+    experiments: Experiments = None,
+    biases: Annotated[dict[str, float] | None, Field(description=(
+        "Optional class label -> bias added to that class's log-score before the argmax, tried instead of any "
+        "decision rule (e.g. the 'biases' tune_decision_rule returns, edited). Applied to every listed experiment."
+        ))] = None,
+    decision_rules: DecisionRules = "applied",
+    where: Where = "",
+    reviewed_labels: Annotated[bool, Field(description=(
+        "Score against the labels as corrected by the review decisions (relabels applied, excluded crops "
+        "dropped), instead of the original labels."))] = False,
+    review_version: Annotated[str, Field(description=(
+        "With reviewed_labels: the review version to read (get_review lists them). Empty for the active one."))] = "",
+    uncertainty: Annotated[bool, Field(description="Also give each metric a 95% bootstrap interval.")] = False,
+    resamples: Annotated[int, Field(description="Bootstrap resamples.", ge=20, le=5000)] = 200,
+) -> str:
+    """get_metrics under hypotheses, changing nothing in the workspace: what the metrics would be with other
+    biases, with or without the decision rule, on a subset of crops (`where`), against the reviewed labels --
+    several of these can be asked side by side, where set_dataset_filter and apply_decision_rule would change
+    the workspace for everyone."""
+    return _run(agent_tools.evaluate, workspace_id, experiments, biases, decision_rules, where, reviewed_labels,
+                review_version, uncertainty, resamples)
+
+
+def get_metric_uncertainty(
+    workspace_id: WorkspaceId,
+    experiments: Experiments = None,
+    resamples: Annotated[int, Field(description="Bootstrap resamples (200 is enough for a 95% interval).",
+                                    ge=20, le=5000)] = 200,
+    cluster_column: Annotated[str, Field(description=(
+        "Optional dataset column whose crops are not independent (an image, a sequence, a site): resample whole "
+        "groups of it -- a cluster bootstrap -- and report the design effect (how much the row-by-row interval "
+        "understated the variance)."))] = "",
+    with_ranking: Annotated[bool, Field(description="Also macro AP and ROC-AUC (slower: a sort per class per "
+                                                    "resample).")] = False,
+    explain: Annotated[str, Field(description=(
+        "Optional experiment to explain: which classes carry the variance of `metric`, which crops move it most "
+        "(the exact leave-one-out effect of each crop -- check their labels first), and, with split_column, "
+        "which values of a column."))] = "",
+    metric: Annotated[str, Field(description="For explain: macro_f1, balanced_accuracy or accuracy.")] = "macro_f1",
+    split_column: Annotated[str, Field(description="For explain: a dataset column to split the variance by.")] = "",
+    where: Where = "",
+    top: Top = agent_tools.DEFAULT_TOP,
+) -> str:
+    """How much each experiment's metrics would move on another draw of the evaluated crops: a 95% bootstrap
+    interval and standard error for accuracy, balanced accuracy, macro and weighted F1, MCC (and macro AP and
+    ROC-AUC with with_ranking). Experiments of one experiment group are read as repeated runs: their spread
+    (across_runs_of_a_group) is the training noise, which resampling the test crops does not measure. Two
+    experiments are only told apart by a difference larger than both; compare_experiments gives the paired
+    interval of a difference, which is narrower than two separate ones."""
+    return _run(agent_tools.get_metric_uncertainty, workspace_id, experiments, resamples, cluster_column,
+                with_ranking, explain, metric, split_column, where, top)
+
+
+def list_notes(
+    query: Annotated[str, Field(description="Optional words every listed note must contain.")] = "",
+    top: Top = agent_tools.MAX_TOP,
+) -> str:
+    """Every note of Lookin's library, without opening a workspace: the library pages (notes common to every
+    workspace -- conventions, decisions, a glossary) and each workspace's notes, most recently changed first,
+    with the key read_note and write_note take."""
+    return _run(agent_tools.list_notes, query, top)
+
+
+def read_note(
+    key: Annotated[str, Field(description="'page:<page id>' or 'ws:<workspace id or name>', as list_notes gives.")],
+    expand: Annotated[bool, Field(description="Write the notes it includes (![[...]]) out in place.")] = True,
+) -> str:
+    """One note as Markdown, with the notes it points at and the notes pointing at it."""
+    return _run(agent_tools.read_note, key, expand)
+
+
+def export_predictions(
+    workspace_id: WorkspaceId,
+    experiment: ExperimentName,
+    dest: Dest = "",
+    where: Where = "",
+    true_label: Annotated[str | None, Field(description="Only crops with this ground-truth label.")] = None,
+    predicted_label: Annotated[str | None, Field(description="Only crops predicted as this label.")] = None,
+    outcome: Annotated[str, Field(description="all, correct or wrong.")] = "all",
+    score_of: Annotated[str | None, Field(description=(
+        "Rank by this class's score; omit to rank by the confidence (the predicted class's score).") )] = None,
+    ascending: Annotated[bool, Field(description="Lowest first.")] = False,
+    with_scores: Annotated[bool, Field(description="One column per class score, 'score:<label>'.")] = True,
+    decision_rules: Annotated[str, Field(description="'applied' or 'plain': see get_metrics.")] = "applied",
+) -> str:
+    """Write one experiment's crops as a CSV, ranked: rank, uuid, crop, true_label, predicted_label,
+    confidence, rank_score, correct, review_status and review_new_label (when the dataset is being reviewed),
+    the dataset's metadata columns, and every class's score -- the table for any statistic Lookin does not
+    compute. Returns its path and a download url."""
+    return _run(agent_tools.export_predictions, workspace_id, experiment, dest, where, true_label, predicted_label,
+                outcome, score_of, ascending, with_scores, decision_rules)
+
+
+def export_embeddings(
+    workspace_id: WorkspaceId,
+    experiment: ExperimentName,
+    dest: Dest = "",
+    where: Where = "",
+    sample: Annotated[int | None, Field(description="Keep at most this many crops, drawn at random.", ge=1)] = None,
+) -> str:
+    """Write one experiment's embeddings as an .npz with arrays uuid, embeddings (N x D, L2-normalised),
+    label, predicted_label and confidence -- the evaluated crops that have one. Returns its path and a
+    download url."""
+    return _run(agent_tools.export_embeddings, workspace_id, experiment, dest, where, sample)
+
+
+def apply_decision_method(
+    workspace_id: WorkspaceId,
+    experiments: Experiments = None,
+    objective: Objective = "macro_f1",
+    excluded: Annotated[list[str] | None, Field(description=(
+        "macro_f1 and weighted_f1 only: classes left out of the objective (the rest count)."))] = None,
+    locked: Locked = None,
+    max_abs_bias: MaxAbsBias = None,
+    tune_on: TuneOn = "val",
+    split_column: SplitColumn = "",
+    split_value: SplitValue = "val",
+    on_load: Annotated[bool | None, Field(description=(
+        "Also fit and apply this method to every experiment loaded from now on that has no rule (true), or stop "
+        "doing so (false). Omit to leave it as it is."))] = None,
+) -> str:
+    """Fit the same decision-rule method -- tuning rows, objective, classes -- to several experiments, each on
+    its own rows (each gets biases of its own: the same biases would not suit another network), and apply it:
+    every tool then reads them through their rule. The method becomes the workspace's. A class an experiment
+    does not have is ignored for it. revert_decision_rule undoes one experiment's rule."""
+    return _run(actions.apply_decision_method, workspace_id, experiments, objective, excluded, locked, max_abs_bias,
+                tune_on, split_column, split_value, on_load)
+
+
+def write_note(
+    key: Annotated[str, Field(description=(
+        "'ws:<workspace id or name>' for a workspace's notes, 'page:<page id>' for a library page, or 'page:' "
+        "with a title to start a new page."))],
+    text: Annotated[str, Field(description=(
+        "Markdown. [[ws:<id or name>]] or [[page:<id>]] links to another note; the same with ! in front, alone "
+        "on its line, shows it in place."))],
+    mode: Annotated[str, Field(description="append (default) or replace.")] = "append",
+    title: Annotated[str, Field(description="For a new page: its title.")] = "",
+) -> str:
+    """Write a note of the library: a workspace's notes (as write_notes) or a library page, common to every
+    workspace and shown on Lookin's Home page."""
+    return _run(actions.write_note, key, text, mode, title)
+
+
 READ_TOOLS = (
     list_workspaces, get_workspace, get_dataset_summary, get_column_stats, get_metrics, get_per_class,
     get_confusions, compare_experiments, get_slices, get_calibration, get_confidence, tune_decision_rule,
@@ -1116,6 +1318,7 @@ READ_TOOLS = (
     compare_embedding_spaces, find_neighbours_across, plot_embedding_comparison, get_class_separability,
     list_saved_views,
     list_datasets, get_dataset, get_dataset_stats, compare_datasets, find_dataset_issues, get_dataset_rows,
+    evaluate, get_metric_uncertainty, list_notes, read_note,
 )
 WRITE_TOOLS = (
     generate_report, create_workspace, update_workspace, duplicate_workspace, delete_workspace, rename_group,
@@ -1127,6 +1330,7 @@ WRITE_TOOLS = (
     export_workspace, import_workspace, record_review_decisions, undo_review_batch, create_review_version,
     export_reviewed_dataset, write_notes, regenerate_notes_recap, set_embedding_comparison,
     rename_saved_view, delete_saved_view,
+    export_predictions, export_embeddings, apply_decision_method, write_note,
 )
 TOOLS = READ_TOOLS + WRITE_TOOLS
 DESTRUCTIVE_TOOLS = (delete_workspace, delete_snapshot, remove_experiment, undo_review_batch, delete_saved_view)

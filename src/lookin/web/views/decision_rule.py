@@ -684,7 +684,7 @@ class DecisionRuleView(RebuildView):
                    + h.button("Save as the workspace's method", act_attr=self.a("save_method"), kind="ghost",
                               title="The method the Sources tab's 'Decision rule on every experiment' fits"))
         saved = dr.normalize_method(state.decision_method or {})
-        same = saved == method
+        same = dr.describe_method(saved) == dr.describe_method(method)
         note = (f'<div class="muted small"><i>Method: {h.e(dr.describe_method(method))}.'
                 f'{"" if same else " The workspace saves another one: " + h.e(dr.describe_method(saved)) + "."}'
                 f'</i></div>')
