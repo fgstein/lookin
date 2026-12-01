@@ -31,7 +31,7 @@
     clearTimeout(timer);
     timer = null;
     ed._lkDirty = false;
-    return window.lookinAct("notes", action || "save", payload(ed));
+    return window.lookinAct(ed.getAttribute("data-target") || "notes", action || "save", payload(ed));
   }
 
   function load(root) {
@@ -114,6 +114,18 @@
   }
 
   document.addEventListener("click", (ev) => {
+    // A reference to another note (core/wiki.py), in a note shown for
+    // reading: opened in the window it is shown in.
+    const ref = ev.target.closest('a[href^="#lookin-note:"]');
+    if (ref) {
+      const host = ref.closest("[data-note-target]");
+      ev.preventDefault();
+      if (host) {
+        window.lookinAct(host.getAttribute("data-note-target"), "open_note",
+                         { key: ref.getAttribute("href").slice("#lookin-note:".length) });
+      }
+      return;
+    }
     const tool = ev.target.closest("[data-notes-cmd]");
     if (tool) {
       const ed = editorOf(tool);

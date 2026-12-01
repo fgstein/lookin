@@ -57,6 +57,10 @@ DOWNLOAD_STATE = {
 }
 
 
+# Notes listed in the side panel; the window lists them all.
+SIDE_NOTES = 5
+
+
 def _when(stamp: str) -> str:
     if not stamp:
         return ""
@@ -181,7 +185,38 @@ class HomeView(View):
         if not self.hub.activated:
             self.hub.activate()
         return (f'<div class="home-grid"><main class="home-main card">{self._workspaces_table()}</main>'
-                f'<aside class="home-side">{self._runs_panel()}{self._datasets_panel()}</aside></div>')
+                f'<aside class="home-side">{self._notes_panel()}{self._runs_panel()}{self._datasets_panel()}</aside></div>')
+
+    # ---- notes ----
+
+    def _notes_panel(self) -> str:
+        """The library's pages and the workspaces' notes written last, and
+        the window that reads and edits them all (views/wiki.py)."""
+        from lookin.core import wiki
+        try:
+            pages = wiki.list_pages()
+            written = wiki.list_workspace_notes(self.workspaces, with_empty=False)
+        except OSError:
+            pages, written = [], []
+        recent = sorted(pages + written, key=lambda n: -n.modified)[:SIDE_NOTES]
+        rows = []
+        for n in recent:
+            icon = "file" if n.kind == wiki.KIND_PAGE else "save"
+            rows.append(f'<button type="button" class="lst-row" style="width:100%;background:none;border-left:0;border-right:0;border-bottom:0;font:inherit;color:inherit;cursor:pointer;text-align:left"'
+                        f'{self.a("open_notes", key=n.key)} title="{h.e(n.title)}">{h.icon(icon, 13)}'
+                        f'<span class="ell grow" style="font-size:12px">{h.e(n.title)}</span>'
+                        f'<span class="small muted nowrap">{h.e(_when(datetime.fromtimestamp(n.modified).isoformat()) if n.modified else "")}</span></button>')
+        if not rows:
+            rows.append(h.empty("No notes yet. Write pages common to every workspace, or read every workspace's "
+                                "notes, in the Notes window."))
+        head = (f'<div class="toolbar"><h2>Notes</h2><span class="muted small">{len(pages)} page(s) · '
+                f'{len(written)} workspace note(s)</span><span class="sp"></span>'
+                f'{h.button("All notes", act_attr=self.a("open_notes"), small=True, cls="btn-acc")}</div>')
+        return f'<section class="card">{head}<div>{"".join(rows)}</div></section>'
+
+    def on_open_notes(self, key: str = "", **_):
+        from lookin.web.views.wiki import NotesDialog
+        self.s.open_dialog(NotesDialog(self.s, select=str(key or "")))
 
     # ---- workspaces ----
 

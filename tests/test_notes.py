@@ -190,3 +190,59 @@ def test_the_tab_keeps_a_note_and_never_saves_over_a_newer_one(built, tmp_path):
     view.on_save(html="<p>typed before seeing it</p>", rev=rev)
     assert "from the agent" in nt.read(workspace) and "typed before" not in nt.read(workspace)
     assert view.rev == rev + 1 and "from the agent" in view.text
+
+
+# ---- the library's notes (core/wiki.py) and the Home page's Notes window ----------
+
+def test_pages_references_and_inclusions(built):
+    from lookin.core import wiki
+
+    workspace = next(w for w in lib.list_workspaces() if w.id == built)
+    nt.write(workspace, "# Example\n\nresnet wins on cats.")
+    page = wiki.create_page("Labelling conventions", "# Labelling conventions\n\nSee [[ws:Example]].\n\n"
+                                                     f"![[ws:{built}]]\n\n![[page:labelling-conventions]]")
+    assert page.id == "labelling-conventions" and page.title == "Labelling conventions"
+    assert wiki.create_page("Labelling conventions").id == "labelling-conventions-2"
+    html = wiki.to_html(page.text, _seen=(page.key,))
+    assert f'href="#lookin-note:ws:{built}"' in html and "resnet wins on cats." in html
+    assert html.count("wiki-inc") >= 2 and "already included" in html
+    assert "resnet wins on cats." in wiki.expanded_markdown(page.text)
+    assert [n.key for n, _ in wiki.backlinks(f"ws:{built}")] == [page.key, "page:labelling-conventions-2"][:1]
+    missing = wiki.to_html("[[ws:nope]]\n\n![[page:gone]]")
+    assert "not found" in missing
+    assert wiki.list_workspace_notes(with_empty=False)[0].id == built
+    assert wiki.delete_page("labelling-conventions-2") and wiki.read_page("labelling-conventions-2") is None
+    with pytest.raises(ValueError):
+        wiki.read_page("../escape")
+
+
+def test_the_home_notes_window_reads_and_edits_without_opening_a_workspace(built):
+    from lookin.core import wiki
+    from lookin.web.render import boot, render_view
+    from lookin.web.session import RequestScope
+    from lookin.web.server import WebApp
+    from lookin.web.views.wiki import MODE_EDIT, NotesDialog
+
+    session = WebApp().store.get("w" * 24, create=True)
+    with RequestScope(session):
+        boot(session, {})
+        home = render_view(session, "home") if "home" in session.views else ""
+    page = wiki.create_page("Team", "# Team\n\n![[ws:Example]]")
+    dialog = NotesDialog(session, select=page.key)
+    session.open_dialog(dialog)
+    with RequestScope(session):
+        html = dialog.render()
+    assert "Team" in html and "No notes yet" in html and "failed" not in html
+    dialog.on_open_note(key=f"ws:{built}")
+    dialog.on_mode(value=MODE_EDIT)
+    with RequestScope(session):
+        assert 'data-target="dlg:' in dialog.render()
+    dialog.on_save(html=md.to_html("# Example\n\nwritten from Home, see [[page:team]]"), rev=dialog.rev)
+    workspace = next(w for w in lib.list_workspaces() if w.id == built)
+    assert "written from Home" in nt.read(workspace) and "[[page:team]]" in nt.read(workspace)
+    dialog.on_save(html="<p>stale</p>", rev=dialog.rev - 1)
+    assert "stale" not in nt.read(workspace)
+    dialog.on_open_note(key="page:team")
+    with RequestScope(session):
+        html = dialog.render()
+    assert "written from Home" in html and "Pointed at by" in html

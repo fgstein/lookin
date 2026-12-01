@@ -47,6 +47,28 @@ TOOLBAR = (
 )
 
 
+def editor_toolbar() -> str:
+    """The formatting buttons above a notes editor (static/js/notes.js
+    acts on the editor of the same card)."""
+    tools = []
+    for command, label, tip in TOOLBAR:
+        if command == "|":
+            tools.append('<span class="nt-sep"></span>')
+            continue
+        inner = h.icon("link", 14) if label == "link" else h.e(label)
+        tools.append(f'<button type="button" class="nt-tool nt-{h.e(command)}" data-notes-cmd="{h.e(command)}" '
+                     f'title="{h.e(tip)}" aria-label="{h.e(tip)}">{inner}</button>')
+    return f'<div class="nt-bar" role="toolbar" aria-label="Formatting">{"".join(tools)}</div>'
+
+
+def editor_html(text: str, rev: int, key: str, target: str = "notes", label: str = "Notes") -> str:
+    """A notes editor holding `text` (Markdown), saving to `target`'s
+    on_save -- the Notes tab's, or the Home page's Notes window."""
+    return (f'<div class="notes-editor" contenteditable="true" spellcheck="true" data-keep data-key="{h.e(key)}" '
+            f'data-target="{h.e(target)}" data-rev="{rev}" data-html="{h.e(md.to_html(text))}" role="textbox" '
+            f'aria-multiline="true" aria-label="{h.e(label)}"></div>')
+
+
 class NotesView(View):
     name = "notes"
     title = "Notes"
@@ -181,22 +203,12 @@ class NotesView(View):
                           title="Write the performance summary again from the current numbers")
                  + h.button("Download .md", act_attr=' data-notes-act="download"', small=True, icon_name="download",
                             title="This note as a Markdown file"))
-        tools = []
-        for command, label, tip in TOOLBAR:
-            if command == "|":
-                tools.append('<span class="nt-sep"></span>')
-                continue
-            inner = h.icon("link", 14) if label == "link" else h.e(label)
-            tools.append(f'<button type="button" class="nt-tool nt-{h.e(command)}" data-notes-cmd="{h.e(command)}" '
-                         f'title="{h.e(tip)}" aria-label="{h.e(tip)}">{inner}</button>')
-        editor = (f'<div class="notes-editor" contenteditable="true" spellcheck="true" data-keep data-key="notes-editor" '
-                  f'data-rev="{self.rev}" data-html="{h.e(md.to_html(self.text))}" role="textbox" aria-multiline="true" '
-                  f'aria-label="Notes"></div>')
+        editor = editor_html(self.text, self.rev, "notes-editor")
         text, kind = self.status
         saved = f"Saved {self.saved_at}" if self.saved_at else ""
         foot = (f'<div class="row small muted" data-key="notes-foot">{h.spinner(self.busy) if self.busy else ""}'
                 f'<span class="grow">{h.e(text)}</span><span>{h.e(saved)}</span></div>')
-        body = f'<div class="nt-bar" role="toolbar" aria-label="Formatting">{"".join(tools)}</div>{editor}{foot}'
+        body = f'{editor_toolbar()}{editor}{foot}'
         return h.section("Notes", body, manual="notes", right=right, sub=where)
 
     # ---- actions ----
