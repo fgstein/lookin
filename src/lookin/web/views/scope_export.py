@@ -342,7 +342,8 @@ class ScopeExportView(RebuildView):
             rule = exp.decision_rule
             out = dr.record_out_labels(rule)
             status = h.banner(
-                f"Written as every tab reads {self.experiment}: with its decision rule ({rule.get('created', '')})"
+                f"Written as every tab reads {self.experiment}: with its decision rule, {dr.describe_rule(rule)} "
+                f"({rule.get('created', '')})"
                 f"{', ' + ', '.join(out) + ' out of the decision' if out else ''}.",
                 "warn" if dr.is_tuned_on_evaluation(rule) else "info")
         else:

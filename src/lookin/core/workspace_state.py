@@ -116,6 +116,11 @@ def load_workspace_state(workspace: lib.Workspace, only=None) -> LoadedWorkspace
         state.set_experiment_color(experiment.name, experiment.color)
         problem = decision_rule.restore(state, experiment.name, experiment.decision_rule)
         if not experiment.decision_rule:
+            if (state.decision_auto and (state.decision_method or {}).get("support")
+                    and experiment.embeddings_path and Path(experiment.embeddings_path).is_file()):
+                # A support-based method reads the embeddings, attached
+                # lazily otherwise.
+                state.experiments[experiment.name].load_embeddings(experiment.embeddings_path)
             problem = decision_rule.auto_apply(state, experiment.name)
         if problem:
             loaded.warnings.append(problem)

@@ -56,8 +56,10 @@ writes a whole report. Typical building: create_workspace (with its dataset), th
 Decision rule: tune_decision_rule finds one bias per class to add to an experiment's log-scores
 before the argmax (favouring rare classes while every crop keeps exactly one class), fitted on the
 dataset's validation rows and scored on the evaluated ones; apply_decision_rule makes the workspace read
-the experiment that way everywhere, revert_decision_rule undoes it. While one is applied, every answer
-about that experiment says so in its warnings.
+the experiment that way everywhere, revert_decision_rule undoes it. With `support`, the biases go on
+scores recomputed from the embeddings and a labelled support set (k nearest neighbours, the network
+mixed with them, nearest class mean or k-means sub-centre) instead of the network's own. While one is
+applied, every answer about that experiment says so in its warnings.
 
 Scope (an object-detection evaluation tool) reads one prediction file per image; check_scope_export and
 export_to_scope write an experiment's decisions back into such files, boxes untouched, so Scope reads them.
@@ -339,6 +341,25 @@ SplitColumn = Annotated[str, Field(description=(
     "tune_on='val': the dataset column naming the split. Omit for the column the workspace filters its "
     "rows on (usually 'split')."))]
 SplitValue = Annotated[str, Field(description="tune_on='val': the value of the validation rows.")]
+Support = Annotated[dict | None, Field(description=(
+    "Optional: score the experiment from a labelled support set instead of the network's own scores, then put "
+    "the biases on those scores. Reads the experiment's embeddings sidecar (every evaluated and tuning row "
+    "needs an embedding, and so do the support rows). An object: method -- 'knn' (the k most similar support "
+    "rows vote, weight exp((cos_j - cos_1)/tau)), 'knn_model' (alpha * the network's probabilities + "
+    "(1 - alpha) * the knn vote), 'class_mean' (softmax of the cosine with each class's support mean / tau) or "
+    "'subcenters' (the same with the closest of `centers` k-means centres per class); split_column (default: "
+    "the workspace's split column) and split_values (default ['train']): the dataset rows used as support; k "
+    "(1-100, default 10), tau (default 0.05), alpha (0-1, default 0.5), balanced (knn votes divided by each "
+    "class's support size, default false), centers (1-16, default 3). The support may not share a row with "
+    "the evaluated rows; a tuning row that is also a support row is scored without itself (leave-one-out). "
+    "Pass back the 'support' object tune_decision_rule returned. Omit for the network's own scores."))]
+TuneSupport = Annotated[bool, Field(description=(
+    "With support: first pick k, tau, balanced and alpha (the temperature alone for class_mean / subcenters) "
+    "by grid search maximising the objective of the plain argmax on the tuning rows. false: use support's "
+    "values as given."))]
+FitBiases = Annotated[bool, Field(description=(
+    "With support: also fit per-class biases on top of its scores (default). false: the support rule's plain "
+    "argmax, every bias 0. Without support, biases are always fitted."))]
 
 
 def tune_decision_rule(
@@ -352,6 +373,17 @@ def tune_decision_rule(
     split_column: SplitColumn = "",
     split_value: SplitValue = "val",
     top: Top = agent_tools.DEFAULT_TOP,
+    support: Support = None,
+    tune_support: TuneSupport = True,
+    fit_biases: FitBiases = True,
+    compare_support_rules: Annotated[bool, Field(description=(
+        "With support: also tune every support rule (knn, knn_model, class_mean, subcenters) on the same support "
+        "and score each one's plain argmax on the evaluated rows, beside the network's own scores -- the class "
+        "mean is the baseline a knn has to beat. Slower."))] = False,
+    check_support: Annotated[bool, Field(description=(
+        "With support: also report how close the support, tuning and evaluated rows sit to their class's "
+        "support mean (each row left out of it). Training rows much tighter than the evaluated rows were pulled "
+        "onto their class centres and make a poor support; a warning says so."))] = False,
     out_of_decision: OutOfDecision = None,
 ) -> str:
     """Find one bias per class that, added to the experiment's log-scores before the argmax
@@ -362,11 +394,15 @@ def tune_decision_rule(
     with the biases, per-class F1 changes, and the one-vs-rest F1-max and AP as a ceiling no such rule
     reaches. With tune_on='test', also cross_fit: the objective fitted on half the rows and scored on
     the other half, which measures the optimism. Biases are defined up to a common constant: one class
-    (reference_class) stays 0. With out_of_decision (background classes), the rule decides among the
-    other classes only, and rows labelled background are left out of the tuning and of every number.
-    Changes nothing; apply_decision_rule makes the workspace use them."""
+    (reference_class) stays 0. With support, the scores are those of a support-based rule (k nearest
+    neighbours, ...) computed from the embeddings: 'plain_argmax' in 'evaluated' is still the network's own,
+    'with_biases' the support rule plus its biases, and the answer gives the 'support' settings to pass to
+    apply_decision_rule. With out_of_decision (background classes), the rule decides among the other classes
+    only, and rows labelled background are left out of the tuning and of every number. Changes nothing;
+    apply_decision_rule makes the workspace use them."""
     return _run(agent_tools.tune_decision_rule, workspace_id, experiment, objective, classes, locked,
-                max_abs_bias, tune_on, split_column, split_value, top, out_of_decision)
+                max_abs_bias, tune_on, split_column, split_value, top, support, tune_support, fit_biases,
+                compare_support_rules, check_support, out_of_decision)
 
 
 def get_confidence(workspace_id: WorkspaceId, experiment: OneOrMany = "", experiments: Experiments = None) -> str:
@@ -851,9 +887,9 @@ def set_experiment_color(
 def apply_decision_rule(
     workspace_id: WorkspaceId,
     name: ExperimentName,
-    biases: Annotated[dict[str, float], Field(description=(
+    biases: Annotated[dict[str, float] | None, Field(description=(
         "Class label -> bias on its log-score, e.g. the 'biases' tune_decision_rule returned (or edited "
-        "values). A class not given stays 0."))],
+        "values). A class not given stays 0. May be omitted with support (every bias 0)."))],
     tune_on: TuneOn = "val",
     split_column: SplitColumn = "",
     split_value: SplitValue = "val",
@@ -861,17 +897,20 @@ def apply_decision_rule(
     classes: Classes = None,
     locked: Locked = None,
     max_abs_bias: MaxAbsBias = None,
+    support: Support = None,
     out_of_decision: OutOfDecision = None,
 ) -> str:
     """Make the workspace read an experiment as if its network carried per-class biases on its logits:
     its scores become softmax(log p + b) in every tab, chart, report and tool, and it shows a badge
     saying so. Records the rows the biases were tuned on (pass the same tune_on, split_column,
     split_value, objective and classes as the tune_decision_rule call they came from: the tuning rows
-    are read again to check them and to record the objective). With out_of_decision, those classes get
-    probability 0 everywhere (bias -inf) and the others are renormalised; give no bias for them.
-    Replaces a rule already applied; revert_decision_rule undoes it."""
+    are read again to check them and to record the objective). With support (the 'support' object
+    tune_decision_rule returned), its scores are first replaced by the support rule's, recomputed from the
+    embeddings, and the biases go on those; its confidence is then the rule's (the share of the vote for
+    knn). With out_of_decision, those classes get probability 0 everywhere (bias -inf) and the others are
+    renormalised; give no bias for them. Replaces a rule already applied; revert_decision_rule undoes it."""
     return _run(actions.apply_decision_rule, workspace_id, name, biases, tune_on, split_column, split_value,
-                objective, classes, locked, max_abs_bias, out_of_decision)
+                objective, classes, locked, max_abs_bias, support, out_of_decision)
 
 
 def revert_decision_rule(workspace_id: WorkspaceId, name: ExperimentName) -> str:
@@ -1297,14 +1336,19 @@ def apply_decision_method(
     on_load: Annotated[bool | None, Field(description=(
         "Also fit and apply this method to every experiment loaded from now on that has no rule (true), or stop "
         "doing so (false). Omit to leave it as it is."))] = None,
+    support: Support = None,
+    tune_support: TuneSupport = True,
+    fit_biases: FitBiases = True,
     out_of_decision: OutOfDecision = None,
 ) -> str:
     """Fit the same decision-rule method -- tuning rows, objective, classes -- to several experiments, each on
     its own rows (each gets biases of its own: the same biases would not suit another network), and apply it:
     every tool then reads them through their rule. The method becomes the workspace's. A class an experiment
-    does not have is ignored for it. revert_decision_rule undoes one experiment's rule."""
+    does not have is ignored for it. With support, each experiment is scored by that support rule from its
+    own embeddings (its settings tuned on its own rows with tune_support), then biased unless fit_biases is
+    false. revert_decision_rule undoes one experiment's rule."""
     return _run(actions.apply_decision_method, workspace_id, experiments, objective, excluded, locked, max_abs_bias,
-                tune_on, split_column, split_value, on_load, out_of_decision)
+                tune_on, split_column, split_value, on_load, support, tune_support, fit_biases, out_of_decision)
 
 
 ScopePool = Annotated[str, Field(description=(

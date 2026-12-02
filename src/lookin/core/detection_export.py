@@ -468,7 +468,8 @@ def experiment_scores(state, experiment_name: str) -> ClassScores:
         probabilities = np.where(total > 0, scores / np.where(total > 0, total, 1.0), 0.0)
     rule = exp.decision_rule
     if rule:
-        source = f"experiment {experiment_name}, read with its decision rule ({rule.get('created', '')})"
+        source = (f"experiment {experiment_name}, read with its decision rule: {dr.describe_rule(rule)} "
+                  f"({rule.get('created', '')})")
     else:
         source = f"experiment {experiment_name}, scores as read (no decision rule applied)"
     labels = [str(l) for l in exp.class_labels[: len(exp.score_cols)]]
@@ -1079,7 +1080,7 @@ def source_markdown(plan: ExportPlan) -> str:
         out = set(rule.get("out_of_decision") or [])
         biases = ", ".join(f"{labels.get(c, c)} {'out of the decision' if c in out else f'{b:+.4f}'}"
                            for c, b in sorted((rule.get("biases") or {}).items()))
-        rule_rows = (f"| decision rule | per-class biases on the log-scores, tuned on {tuned}, "
+        rule_rows = (f"| decision rule | {dr.describe_rule(rule)}, tuned on {tuned}, "
                      f"{rule.get('objective') or 'set by hand'}, {rule.get('created', '')} |\n"
                      f"| biases | {biases} |\n")
     else:

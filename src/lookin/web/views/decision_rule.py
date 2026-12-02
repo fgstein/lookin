@@ -12,6 +12,14 @@ one-vs-rest curve); and the confusion matrix before, after and the change.
 "Apply to the workspace" makes every tab read the experiment as if its
 network carried the biases (AppState.apply_decision_rule).
 
+The biases go on the network's own scores, or -- "Scores the rule starts
+from" -- on scores recomputed from the experiment's embeddings and a
+labelled support set (core/support_rule.py: k nearest neighbours, the model
+mixed with them, nearest class mean or sub-centre). That section also tunes
+the rule's parameters on the tuning rows, compares every rule on the same
+support, and checks whether the support was pulled onto its class centres
+by training.
+
 Everything computed runs on this view's job: reading the validation rows,
 fitting, and re-evaluating after a bias is typed. The tab always works from
 the scores as read (AppState.raw_merged), whatever rule is applied.
@@ -30,6 +38,7 @@ import pandas as pd
 from lookin.core import charts
 from lookin.core import class_focus as cf
 from lookin.core import decision_rule as dr
+from lookin.core import support_rule as sr
 from lookin.core.chart_style import color_for_experiment
 from lookin.core.metrics import ExperimentMetrics, compute_metrics
 from lookin.web import html as h
@@ -54,6 +63,11 @@ BEFORE_COLOR = "#9aa0aa"
 # How often a running fit may redraw its progress line.
 PROGRESS_EVERY = 0.4
 DASH = "—"
+
+# Where the scores the biases go on come from -- keys of this view only.
+SOURCE_MODEL = "model"
+SOURCE_SUPPORT = "support"
+SOURCES = ((SOURCE_MODEL, "The model's scores"), (SOURCE_SUPPORT, "A support set"))
 
 SUMMARY_ROWS = (
     ("accuracy", "Accuracy"),
@@ -108,10 +122,18 @@ class _Context:
     check: Optional[dr.PoolCheck] = None
     before: Optional[ExperimentMetrics] = None
     problem: str = ""                       # why nothing can be tuned
+    # The rows as read, kept aside while a support rule scores them.
+    raw_eval_frame: Optional[pd.DataFrame] = None
+    raw_eval_problem: Optional[dr.Problem] = None
+    raw_pool: Optional[dr.TuningPool] = None
+    raw_tuning_problem: Optional[dr.Problem] = None
+    support_set: Optional[sr.Support] = None
+    support_problem: str = ""               # why the support rule cannot score these rows
+    n_tuning_in_support: int = 0
 
     @property
     def usable(self) -> bool:
-        return not self.problem and self.tuning_problem is not None and (
+        return not self.problem and not self.support_problem and self.tuning_problem is not None and (
             self.check is None or self.check.blocking is None)
 
 
@@ -174,6 +196,18 @@ class DecisionRuleView(RebuildView):
         self.apply_to: Optional[set] = None
         self.many_report: list = []     # [(experiment, outcome text, kind)] of the last run
         self._method_adopted = False
+        # The scores the biases go on (core/support_rule.py).
+        self.source = SOURCE_MODEL
+        self.support: dict = sr.default_settings()
+        self._support_key = None
+        self.support_tuned: Optional[sr.TuneResult] = None
+        self.support_compare: Optional[list] = None   # compare_methods() rows
+        self.support_compactness: Optional[list] = None
+        self._support_reports_key = None
+        # The method applied to other experiments: tune the support rule on
+        # each one's rows; fit biases on top of it.
+        self.method_tune_support = True
+        self.method_fit_biases = True
 
     # ---- lifecycle -----------------------------------------------------
 
@@ -207,6 +241,8 @@ class DecisionRuleView(RebuildView):
         self.biases = self._biases_from_rule(exp, rule) if rule else {}
         if rule:
             self.out_of_decision = set(dr.record_out_labels(rule)) & labels
+            self._adopt_support(dr.rule_support(rule))
+        self.support_tuned = None
 
     @staticmethod
     def _biases_from_rule(exp, rule) -> dict:
@@ -243,17 +279,75 @@ class DecisionRuleView(RebuildView):
     def _key(self) -> tuple:
         return (self.experiment, self.pool, self.split_column, self.split_value)
 
+    def _support_state(self) -> tuple:
+        if self.source != SOURCE_SUPPORT:
+            return (SOURCE_MODEL,)
+        return (SOURCE_SUPPORT, *(str(self.support[k]) for k in sr.SETTING_KEYS))
+
+    def _support_settings(self) -> Optional[dict]:
+        return sr.normalize_settings(self.support) if self.source == SOURCE_SUPPORT else None
+
+    def _adopt_support(self, settings: Optional[dict]) -> None:
+        settings = sr.normalize_settings(settings)
+        if settings is None:
+            self.source = SOURCE_MODEL
+            return
+        self.source = SOURCE_SUPPORT
+        self.support = {k: settings[k] for k in sr.SETTING_KEYS}
+
     def _prepare(self) -> None:
         """Read what the chosen experiment and tuning rows need (once per
-        choice), then evaluate."""
+        choice), score them with the support rule when one is chosen, then
+        evaluate."""
         self._sync()
         if self.experiment is None or self.state.dataset is None:
             self.ctx = None
             return
         if self._ctx_key != self._key() or self.ctx is None:
             self.ctx = self._read_context()
+            ctx = self.ctx
+            ctx.raw_eval_frame, ctx.raw_eval_problem = ctx.eval_frame, ctx.eval_problem
+            ctx.raw_pool, ctx.raw_tuning_problem = ctx.pool, ctx.tuning_problem
             self._ctx_key = self._key()
+            self._support_key = None
+        if self._support_key != self._support_state():
+            self._score_support(self.ctx)
+            self._support_key = self._support_state()
         self._evaluate()
+
+    def _score_support(self, ctx: _Context) -> None:
+        """The evaluated and tuning rows as the chosen scores give them: as
+        read, or through the support rule."""
+        ctx.eval_frame, ctx.eval_problem = ctx.raw_eval_frame, ctx.raw_eval_problem
+        ctx.pool, ctx.tuning_problem = ctx.raw_pool, ctx.raw_tuning_problem
+        ctx.support_set, ctx.support_problem, ctx.n_tuning_in_support = None, "", 0
+        settings = self._support_settings()
+        if settings is None or ctx.problem or ctx.raw_eval_problem is None:
+            return
+        name, state = ctx.experiment, self.state
+        try:
+            self.set_progress("Reading the support rows...")
+            support = sr.build_support(state, name, settings)
+            sr.check_support(support, ctx.raw_eval_frame[ctx.uuid_col])
+            ctx.eval_frame = sr.transform_frame(state, name, settings, ctx.raw_eval_frame, "evaluated rows", support,
+                                                self.set_progress)
+            ctx.eval_problem = dr.prepare(ctx.eval_frame, ctx.label_col, ctx.score_cols, ctx.labels)
+            if self.pool == dr.POOL_TEST:
+                ctx.pool, ctx.tuning_problem = dr.evaluation_as_tuning_pool(ctx.eval_frame), ctx.eval_problem
+            elif ctx.raw_pool is not None and ctx.raw_pool.frame is not None and ctx.raw_tuning_problem is not None:
+                frame = sr.transform_frame(state, name, settings, ctx.raw_pool.frame, "tuning rows", support,
+                                           self.set_progress)
+                from dataclasses import replace
+                ctx.pool = replace(ctx.raw_pool, frame=frame)
+                ctx.tuning_problem = dr.prepare(frame, ctx.label_col, ctx.score_cols, ctx.labels,
+                                                space=ctx.eval_problem.space)
+                ctx.n_tuning_in_support = len(set(support.uuids.tolist())
+                                              & set(ctx.raw_pool.frame[ctx.uuid_col].astype(str)))
+            ctx.support_set = support
+        except ValueError as ex:
+            ctx.eval_frame, ctx.eval_problem = ctx.raw_eval_frame, ctx.raw_eval_problem
+            ctx.pool, ctx.tuning_problem = ctx.raw_pool, ctx.raw_tuning_problem
+            ctx.support_problem = str(ex)
 
     def _read_context(self) -> _Context:
         state = self.state
@@ -331,8 +425,10 @@ class DecisionRuleView(RebuildView):
             if out_labels:
                 # The plain argmax on the same rows: those labelled with a class
                 # out of the decision have no right answer among the others.
-                kept = dr.drop_out_rows(ctx.eval_frame, ctx.label_col, out_labels)
-                out.n_out_rows = len(ctx.eval_frame) - len(kept)
+                # The plain argmax is the network's own scores, as ctx.before.
+                raw = ctx.raw_eval_frame if ctx.raw_eval_frame is not None else ctx.eval_frame
+                kept = dr.drop_out_rows(raw, ctx.label_col, out_labels)
+                out.n_out_rows = len(raw) - len(kept)
                 out.before = compute_metrics(name, kept, ctx.label_col, ctx.score_cols, exp.class_labels)
             if ctx.tuning_problem is not None:
                 try:
@@ -607,8 +703,9 @@ class DecisionRuleView(RebuildView):
             self.biases = self._biases_from_rule(exp, exp.decision_rule)
             labels = {str(l) for l in exp.class_labels[: len(exp.score_cols)]}
             self.out_of_decision = set(dr.record_out_labels(exp.decision_rule)) & labels
+            self._adopt_support(dr.rule_support(exp.decision_rule))
             self.fit = None
-            self.rebuild(self._evaluate, clear_stale=False)
+            self.rebuild(self._prepare, clear_stale=False)
 
     def on_metric(self, value="", **_):
         if value in METRIC_OPTIONS:
@@ -622,6 +719,148 @@ class DecisionRuleView(RebuildView):
         if self.ctx is not None:
             self.rebuild(lambda: setattr(self.out, "sweep", self._sweep_html(self.ctx)), clear_stale=False)
 
+    # ---- the scores the rule starts from (core/support_rule.py) ----------------
+
+    def _support_changed(self) -> None:
+        """New scores: the biases were for the old ones."""
+        self.biases = {}
+        self.fit = None
+        self.sweep_class = None
+        self.rebuild(self._prepare, clear_stale=False)
+
+    def on_source(self, value="", **_):
+        if value in dict(SOURCES) and value != self.source:
+            self.source = value
+            self.support_tuned = None
+            self._support_changed()
+
+    def on_support_method(self, value="", **_):
+        if value in sr.METHOD_KEYS and value != self.support["method"]:
+            self.support["method"] = value
+            self.support_tuned = None
+            self._support_changed()
+
+    def on_support_column(self, value="", **_):
+        self.support["split_column"] = str(value).strip()
+        self._support_reports_key = None
+        self._support_changed()
+
+    def on_support_values(self, value="", **_):
+        values = sr.split_values(value)
+        if not values:
+            self.message = "Name at least one split value for the support rows, e.g. train."
+            return
+        self.message = ""
+        self.support["split_values"] = values
+        self._support_reports_key = None
+        self._support_changed()
+
+    def _support_number(self, key: str, value, cast, what: str, low: float, high: float) -> None:
+        try:
+            number = cast(str(value).strip())
+            if not (low <= number <= high):
+                raise ValueError
+        except ValueError:
+            self.message = f"{what} must be a number from {low:g} to {high:g}."
+            return
+        self.message = ""
+        self.support[key] = number
+        self._support_changed()
+
+    def on_support_k(self, value="", **_):
+        self._support_number("k", value, int, "k", 1, sr.MAX_K)
+
+    def on_support_tau(self, value="", **_):
+        self._support_number("tau", value, float, "The temperature", 1e-4, 100)
+
+    def on_support_alpha(self, value="", **_):
+        self._support_number("alpha", value, float, "The model's weight", 0, 1)
+
+    def on_support_centers(self, value="", **_):
+        self._support_number("centers", value, int, "The number of centres", 1, sr.MAX_CENTERS)
+
+    def on_support_balanced(self, value=False, **_):
+        self.support["balanced"] = bool(value)
+        self._support_changed()
+
+    def _raw_tuning_frame(self) -> Optional[pd.DataFrame]:
+        ctx = self.ctx
+        if ctx is None:
+            return None
+        if self.pool == dr.POOL_TEST:
+            return ctx.raw_eval_frame
+        return ctx.raw_pool.frame if ctx.raw_pool is not None else None
+
+    def on_support_tune(self, **_):
+        if self.ctx is None or self.ctx.support_set is None or self._raw_tuning_frame() is None or self.running:
+            return
+        self.rebuild(self._tune_support, clear_stale=False)
+
+    def _tune_support(self) -> None:
+        ctx = self.ctx
+        result = sr.tune(self.state, ctx.experiment, self._support_settings(), self._raw_tuning_frame(), self._spec(),
+                         support=ctx.support_set, progress=self.set_progress)
+        self.support = {k: result.settings[k] for k in sr.SETTING_KEYS}
+        self.support_tuned = result
+        self.biases = {}
+        self.fit = None
+        self._score_support(ctx)
+        self._support_key = self._support_state()
+        self._evaluate()
+
+    def on_support_compare(self, **_):
+        if self.ctx is None or self.ctx.support_set is None or self._raw_tuning_frame() is None or self.running:
+            return
+        self.rebuild(self._compare_support, clear_stale=False)
+
+    def _compare_support(self) -> None:
+        ctx = self.ctx
+        self.support_compare = sr.compare_methods(self.state, ctx.experiment, self._support_settings(),
+                                                  self._raw_tuning_frame(), ctx.raw_eval_frame, self._spec(),
+                                                  progress=self.set_progress)
+        self._support_reports_key = self._reports_key()
+        self.set_progress("")
+
+    def on_support_use(self, method="", **_):
+        row = next((r for r in self.support_compare or () if r["method"] == method), None)
+        if row is None:
+            return
+        if row["settings"] is None:
+            self.source = SOURCE_MODEL
+        else:
+            self.source = SOURCE_SUPPORT
+            self.support = {k: row["settings"][k] for k in sr.SETTING_KEYS}
+        self.support_tuned = None
+        self._support_changed()
+
+    def on_support_check(self, **_):
+        if self.ctx is None or self.ctx.support_set is None or self.running:
+            return
+        self.rebuild(self._check_support, clear_stale=False)
+
+    def _check_support(self) -> None:
+        ctx = self.ctx
+        self.set_progress("Measuring how close each pool sits to its class means...")
+        pools = []
+        tuning = self._raw_tuning_frame()
+        if self.pool == dr.POOL_VAL and tuning is not None:
+            pools.append(("Tuning rows", tuning))
+        pools.append(("Evaluated rows", ctx.raw_eval_frame))
+        self.support_compactness = sr.compactness(self.state, ctx.experiment, ctx.support_set, pools)
+        self._support_reports_key = self._reports_key()
+        self.set_progress("")
+
+    def _reports_key(self) -> tuple:
+        """What the comparison and the compactness depend on: the rows and
+        the support split -- not k or tau."""
+        return (self._key(), self.support["split_column"], tuple(self.support["split_values"]))
+
+    def on_method_tune(self, value=False, **_):
+        self.method_tune_support = bool(value)
+
+    def on_method_biases(self, value=False, **_):
+        self.method_fit_biases = bool(value)
+
     # ---- the method, on several experiments ----------------------------------
 
     def _method(self) -> dict:
@@ -631,10 +870,14 @@ class DecisionRuleView(RebuildView):
                 bound = abs(float(self.bound_text))
             except ValueError:
                 bound = None
+        support = self._support_settings()
+        if support is not None:
+            support = dict(support, tune=self.method_tune_support)
         return dr.normalize_method({
             "tune_on": self.pool, "split_column": self.split_column, "split_value": self.split_value,
             "objective": self.objective, "excluded": sorted(self.excluded), "locked": sorted(self.locked),
-            "max_abs_bias": bound, "out_of_decision": sorted(self.out_of_decision)})
+            "max_abs_bias": bound, "out_of_decision": sorted(self.out_of_decision), "support": support,
+            "fit_biases": self.method_fit_biases})
 
     def _adopt_method(self, method: dict) -> None:
         method = dr.normalize_method(method)
@@ -644,6 +887,10 @@ class DecisionRuleView(RebuildView):
         self.split_value = method["split_value"]
         self.objective = method["objective"]
         self.bound_text = "" if method["max_abs_bias"] is None else f"{method['max_abs_bias']:g}"
+        self._adopt_support(method["support"])
+        if method["support"] is not None:
+            self.method_tune_support = bool(method["support"].get("tune", False))
+        self.method_fit_biases = method["fit_biases"]
 
     def on_apply_to(self, name="", value=False, **_):
         if name in self.state.experiments:
@@ -721,6 +968,15 @@ class DecisionRuleView(RebuildView):
                         f'{rule_tag(state, name)}{outcome}</div>')
         n = len([x for x in names if x in ticked])
         method = self._method()
+        options = ""
+        if method["support"] is not None:
+            options = ('<div class="row-wrap">'
+                       + h.checkbox("Tune the support rule on each one's rows", self.method_tune_support,
+                                    change=self.c("method_tune"),
+                                    title="k, temperature, ... tuned again on each experiment; unticked, the "
+                                          "settings above are used as they are")
+                       + h.checkbox("Fit biases on top", self.method_fit_biases, change=self.c("method_biases"))
+                       + "</div>")
         actions = (h.button("All", act_attr=self.a("apply_to_all", value="all"), small=True, kind="ghost")
                    + h.button("None", act_attr=self.a("apply_to_all", value="none"), small=True, kind="ghost"))
         buttons = (h.button(f"Fit and apply to {n} experiment(s)", act_attr=self.a("apply_many"), kind="primary",
@@ -737,7 +993,7 @@ class DecisionRuleView(RebuildView):
                 f'{"" if same else " The workspace saves another one: " + h.e(dr.describe_method(saved)) + "."}'
                 f'</i></div>')
         body = (f'<div class="row-wrap">{actions}</div><div class="stack" style="gap:2px">{"".join(rows)}</div>'
-                f'<div class="row-wrap">{buttons}</div>{note}')
+                f'{options}<div class="row-wrap">{buttons}</div>{note}')
         return h.section("Same method, other experiments", body, manual="decision-rule-many",
                          sub="The settings above, fitted again on each one's own rows -- not the same biases.")
 
@@ -746,6 +1002,10 @@ class DecisionRuleView(RebuildView):
     def _record(self) -> dict:
         ctx = self.ctx
         spec = self._spec()
+        support = None
+        if ctx.support_set is not None and self._support_settings() is not None:
+            support = sr.record_settings(self._support_settings(), ctx.support_set,
+                                         self.state.experiments[ctx.experiment])
         return dr.make_record(
             ctx.score_cols, ctx.labels, self._bias_vector(ctx.labels), ctx.eval_problem.space, self.pool,
             split_column=self.split_column if self.pool == dr.POOL_VAL else "",
@@ -753,7 +1013,7 @@ class DecisionRuleView(RebuildView):
             n_rows=ctx.tuning_problem.n_rows if ctx.tuning_problem is not None else 0,
             objective=self.objective, classes=spec.classes, locked=spec.locked, max_abs_bias=spec.max_abs_bias,
             objective_before=self.out.objective_before, objective_after=self.out.objective_now,
-            out_of_decision=spec.out_of_decision)
+            out_of_decision=spec.out_of_decision, support=support)
 
     def on_apply(self, **_):
         ctx = self.ctx
@@ -778,7 +1038,7 @@ class DecisionRuleView(RebuildView):
             self.s.toast(f"Not applied: {ex}", "error")
             return
         _log(f"decision rule applied to '{name}' (tuned on {record['tuned_on']})")
-        self.s.toast(f"Decision rule applied to {name}: every tab now reads it with these biases.", "ok")
+        self.s.toast(f"Decision rule applied to {name}: every tab now reads it with {dr.describe_rule(record)}.", "ok")
         self.s.notify_change()
 
     def on_revert(self, **_):
@@ -818,6 +1078,8 @@ class DecisionRuleView(RebuildView):
         if ctx.problem:
             parts.append(h.banner(ctx.problem, "error"))
         parts.append(self._pool_html(ctx))
+        if ctx.raw_eval_problem is not None:
+            parts.append(self._support_html(ctx))
         if ctx.eval_problem is not None:
             parts.append(self._tuning_html(ctx))
             parts.append(self._summary_html(ctx))
@@ -851,15 +1113,16 @@ class DecisionRuleView(RebuildView):
                      else f"{rule.get('n_rows', 0):,} rows where '{rule.get('split_column')}' is "
                           f"'{rule.get('split_value')}'")
             status = h.banner(
-                f"A decision rule is applied to {self.experiment}: every tab reads it with these biases "
-                f"(tuned on {tuned}, {rule.get('created', '')}).",
+                f"A decision rule is applied to {self.experiment}: every tab reads it with "
+                f"{dr.describe_rule(rule)} (tuned on {tuned}, {rule.get('created', '')}).",
                 "warn" if dr.is_tuned_on_evaluation(rule) else "info",
                 actions=(h.button("Show its biases", act_attr=self.a("load_applied"), small=True)
                          + h.button("Revert", act_attr=self.a("revert"), small=True, icon_name="x")))
         body = (f'<div class="row-wrap">{picker}{rule_tag(state, self.experiment) if self.experiment else ""}</div>'
                 f'{status}')
         return h.section("Decision rule", body, manual="decision-rule",
-                         sub="One bias per class added to the log-scores before the argmax.")
+                         sub="One bias per class added to the log-scores before the argmax -- the model's scores, "
+                             "or a support set's.")
 
     def _pool_html(self, ctx: _Context) -> str:
         pool_pick = h.segmented(((dr.POOL_VAL, "Validation rows"), (dr.POOL_TEST, "Evaluated rows")), self.pool,
@@ -894,6 +1157,118 @@ class DecisionRuleView(RebuildView):
                                         f"the tuning rows.", "warn"))
         return h.section("Tuning rows", controls + "".join(banners), manual="decision-rule-pools",
                          sub="The rows the biases are fitted to. The evaluated rows are the ones every tab uses.")
+
+    def _support_html(self, ctx: _Context) -> str:
+        source = h.segmented(SOURCES, self.source, act_for=lambda k: self.a("source", value=k), label="From")
+        controls = f'<div class="row-wrap"><b class="small">From</b>{source}</div>'
+        if self.source != SOURCE_SUPPORT:
+            return h.section("Scores the rule starts from", controls, manual="decision-rule-support",
+                             sub="The network's own scores, or scores recomputed from the embeddings and a "
+                                 "labelled support set.")
+        s = self.support
+        method = s["method"]
+        fields = [h.select(list(sr.METHODS), method, change=self.c("support_method"), label="Rule"),
+                  h.text_input(s["split_column"], label="Support rows where column", width=110,
+                               placeholder=sr._default_split_column(self.state) if self.state.dataset else "split",
+                               change=self.c("support_column")),
+                  h.text_input(", ".join(s["split_values"]), label="is", width=110, change=self.c("support_values"),
+                               title="One or more values, separated by commas: train, or train, val")]
+        if method in sr.NEIGHBOUR_METHODS:
+            fields.append(h.text_input(str(s["k"]), label="k", width=56, change=self.c("support_k"), mono=True,
+                                       title=f"Neighbours that vote, 1 to {sr.MAX_K}"))
+        fields.append(h.text_input(f"{s['tau']:g}", label="Temperature", width=64, change=self.c("support_tau"),
+                                   mono=True, title="Smaller: the closest rows weigh more"))
+        if method == sr.METHOD_KNN_MODEL:
+            fields.append(h.text_input(f"{s['alpha']:g}", label="Model's weight", width=56,
+                                       change=self.c("support_alpha"), mono=True,
+                                       title="0: the neighbours alone, 1: the model alone"))
+        if method == sr.METHOD_SUBCENTERS:
+            fields.append(h.text_input(str(s["centers"]), label="Centres per class", width=56,
+                                       change=self.c("support_centers"), mono=True))
+        if method in sr.NEIGHBOUR_METHODS:
+            fields.append(h.checkbox("Balanced", s["balanced"], change=self.c("support_balanced"),
+                                     title="Each class's vote divided by its number of support rows"))
+        ready = ctx.support_set is not None and self._raw_tuning_frame() is not None and not self.running
+        buttons = (h.button("Tune on the tuning rows", act_attr=self.a("support_tune"), kind="primary",
+                            icon_name="chart", disabled=not ready,
+                            title="The settings of this rule that maximise the objective below on the tuning rows")
+                   + h.button("Compare the rules", act_attr=self.a("support_compare"), disabled=not ready,
+                              title="Every rule on this support, each tuned on the tuning rows, beside the model")
+                   + h.button("Check the support", act_attr=self.a("support_check"),
+                              disabled=ctx.support_set is None or self.running,
+                              title="Whether training pulled the support rows onto their class centres"))
+        controls += f'<div class="row-wrap">{"".join(fields)}</div><div class="row-wrap">{buttons}</div>'
+        notes = []
+        exp = self.state.experiments.get(ctx.experiment)
+        if ctx.support_problem:
+            kind = "info" if exp is not None and not exp.has_embeddings() else "error"
+            notes.append(h.banner(ctx.support_problem, kind))
+        support = ctx.support_set
+        if support is not None:
+            where = f"'{support.split_column}' is " + " or ".join(f"'{v}'" for v in support.split_values)
+            notes.append(h.banner(f"{support.n_rows:,} support rows (where {where}), none of them evaluated.", "ok"))
+            for warning in support.warnings:
+                notes.append(h.banner(warning, "warn"))
+            if ctx.n_tuning_in_support:
+                text = (f"{ctx.n_tuning_in_support:,} tuning rows are also support rows: each is scored without "
+                        f"itself (leave-one-out).")
+                if method == sr.METHOD_SUBCENTERS:
+                    notes.append(h.banner(text + " The k-means centres are fitted with them, though: the objective "
+                                                 "on the tuning rows is slightly optimistic.", "warn"))
+                else:
+                    notes.append(f'<div class="muted small"><i>{h.e(text)}</i></div>')
+        if self.support_tuned is not None:
+            r = self.support_tuned
+            notes.append(f'<div class="muted small"><i>Tuned: {h.e(sr.describe(r.settings))} is the best of '
+                         f'{len(r.trials)} setting(s), {h.e(_objective_label(self.objective))} {_fmt(r.objective)} '
+                         f'on {r.n_rows:,} tuning rows.</i></div>')
+        if self._support_reports_key == self._reports_key():
+            notes.append(self._compactness_html())
+            notes.append(self._compare_html())
+        return h.section("Scores the rule starts from", controls + "".join(notes), manual="decision-rule-support",
+                         sub="The network's own scores, or scores recomputed from the embeddings and a labelled "
+                             "support set.")
+
+    def _compactness_html(self) -> str:
+        rows = self.support_compactness
+        if not rows:
+            return ""
+        body = "".join(f'<tr><td>{h.e(r.name)}</td><td class="num">{r.n_rows:,}</td>'
+                       f'<td class="num">{_fmt(r.mean)}</td><td class="num">{_fmt(r.median)}</td></tr>' for r in rows)
+        table = ('<div class="tbl-wrap"><table class="tbl compact"><thead><tr><th>Pool</th><th class="num">Rows</th>'
+                 '<th class="num" title="Cosine with the support mean of the row\'s own class, the row itself left '
+                 'out of it">Similarity to own class mean</th><th class="num">Median</th></tr></thead>'
+                 f'<tbody>{body}</tbody></table></div>')
+        note = sr.collapse_note(rows)
+        return (f'<div class="row-wrap" style="align-items:flex-start">{table}'
+                f'{h.info_btn("decision-rule-support-collapse")}</div>' + (h.banner(note, "warn") if note else ""))
+
+    def _compare_html(self) -> str:
+        rows = self.support_compare
+        if not rows:
+            return ""
+        current = self._support_settings()
+        body = []
+        for r in rows:
+            settings = r["settings"]
+            name = "The model's scores" if settings is None else sr.method_label(r["method"])
+            detail = sr.describe_params(settings)
+            in_use = (settings is None and current is None) or (
+                settings is not None and current is not None and sr.same_rule(settings, current))
+            use = ('<span class="muted small">in use</span>' if in_use else
+                   h.button("Use", act_attr=self.a("support_use", method=r["method"]), small=True, kind="ghost"))
+            ev = r["evaluated"]
+            body.append(f'<tr><td><b>{h.e(name)}</b></td><td class="small">{h.e(detail)}</td>'
+                        f'<td class="num">{_fmt(r["objective_tuning"])}</td><td class="num">{_fmt(ev["accuracy"])}</td>'
+                        f'<td class="num">{_fmt(ev["macro_f1"])}</td><td class="num">{_fmt(ev["balanced_accuracy"])}</td>'
+                        f'<td>{use}</td></tr>')
+        head = (f'<tr><th>Rule</th><th>Settings</th><th class="num">{h.e(_objective_label(self.objective))} '
+                f'(tuning rows)</th><th class="num">Accuracy</th><th class="num">Macro F1</th>'
+                f'<th class="num">Balanced accuracy</th><th></th></tr>')
+        return (f'<div class="tbl-wrap"><table class="tbl compact"><thead>{head}</thead>'
+                f'<tbody>{"".join(body)}</tbody></table></div>'
+                '<div class="muted small"><i>Plain argmax, no bias. Accuracy, macro F1 and balanced accuracy on the '
+                'evaluated rows.</i></div>')
 
     def _tuning_html(self, ctx: _Context) -> str:
         objective = h.select(list(dr.OBJECTIVES), self.objective, change=self.c("objective"), label="Maximise")
@@ -1015,12 +1390,13 @@ class DecisionRuleView(RebuildView):
         applied = exp is not None and exp.decision_rule is not None
         same = applied and np.allclose(
             self._bias_vector(ctx.labels),
-            np.array([float(exp.decision_rule["biases"].get(str(c), 0.0)) for c in ctx.score_cols]), atol=1e-9
-        ) and set(dr.record_out_labels(exp.decision_rule)) == set(self._out_labels(ctx.labels))
-        apply_label = "Applied" if same else ("Apply these biases instead" if applied else "Apply to the workspace")
+            np.array([float(exp.decision_rule["biases"].get(str(c), 0.0)) for c in ctx.score_cols]), atol=1e-9) \
+            and sr.same_rule(dr.rule_support(exp.decision_rule), self._support_settings()) \
+            and set(dr.record_out_labels(exp.decision_rule)) == set(self._out_labels(ctx.labels))
+        apply_label = "Applied" if same else ("Apply this rule instead" if applied else "Apply to the workspace")
         actions = (h.button(apply_label, act_attr=self.a("apply"), kind="primary" if not same else "",
                             icon_name="check", disabled=same or not ctx.usable or self.running,
-                            title="Every tab then reads this experiment as if its network carried these biases")
+                            title="Every tab then reads this experiment with these scores and biases")
                    + (h.button("Revert", act_attr=self.a("revert"), icon_name="x") if applied else "")
                    + h.button("Export JSON", act_attr=self.a("export"), icon_name="download", kind="ghost",
                               title="The biases, keyed by score column, and how they were obtained"))

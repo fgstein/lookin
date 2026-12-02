@@ -283,4 +283,141 @@ PAGES = (
         see_also=("decision-rule", "scope-export-modes"),
         keywords=("background", "false alarm", "reject", "out of the decision", "negative class", "objects only"),
     ),
+    ManualPage(
+        id="decision-rule-support",
+        title="Scores from a support set: k nearest neighbours and class means",
+        summary=(
+            "Instead of the network's own head -- typically the cosine of an embedding with one prototype per "
+            "class -- a support-based rule scores a crop from labelled examples: the training rows, say, read "
+            "with their embeddings. It is recomputed from the experiment's embeddings sidecar, and the biases "
+            "of the tab are then added to its scores like to the network's."
+        ),
+        shown_in="Decision Rule tab (\"Scores the rule starts from\")",
+        blocks=(
+            Heading("The support"),
+            Para(
+                "The support rows are the rows of the dataset CSV whose split column holds the values you name "
+                "(*train* by default; several values are separated by commas, e.g. *train, val*), read through "
+                "the review overlay when it is on, with their embeddings from the experiment's sidecar. Rows "
+                "with no embedding, or with a label that has no score column, are left out and counted. Every "
+                "similarity is the cosine of L2-normalised embeddings."
+            ),
+            Heading("The four rules"),
+            Para("k nearest neighbours: the $k$ most similar support rows vote, the closest weighing most."),
+            Equation(
+                r"v_c(x) = \sum_{j \in N_k(x),\, y_j = c} \exp\left(\frac{s_j - s_1}{\tau}\right)",
+                where=(
+                    (r"N_k(x)", "the $k$ support rows most similar to $x$, $s_1 \\geq s_2 \\geq \\ldots$ their cosines"),
+                    (r"\tau", "the temperature: small, the nearest row decides; large, every neighbour counts the same"),
+                ),
+            ),
+            Equation(
+                r"p_c(x) = \frac{v_c(x) / n_c}{\sum_{c'} v_{c'}(x) / n_{c'}}",
+                where=((r"n_c", "the support rows of class $c$ -- only with *Balanced*; otherwise every $n_c = 1$"),),
+                note="Balanced: a class does not win by being everywhere in the support.",
+            ),
+            Para(
+                "Model + k nearest neighbours: the network's own probabilities (the softmax of its logits, or "
+                "its probabilities as read) mixed with the vote."
+            ),
+            Equation(r"p_c(x) = \alpha\, p^{\mathrm{model}}_c(x) + (1 - \alpha)\, p^{\mathrm{knn}}_c(x)"),
+            Para(
+                "Nearest class mean: one centre per class, the normalised mean $\\mu_c$ of its support rows. "
+                "Nearest sub-centre: $K$ k-means centres $v_{c1} \\ldots v_{cK}$ per class, the class scoring "
+                "its closest one -- one prototype per mode of the class rather than one per class."
+            ),
+            Equation(r"p_c(x) = \mathrm{softmax}_c \left( \frac{\cos(x, \mu_c)}{\tau} \right)"),
+            Equation(r"p_c(x) = \mathrm{softmax}_c \left( \max_k \frac{\cos(x, v_{ck})}{\tau} \right)"),
+            Para(
+                "Every rule ends mixed with a little of the uniform distribution, so every score is positive "
+                "and a bias can still reach a class no neighbour voted for:"
+            ),
+            Equation(r"p_c \leftarrow (1 - \epsilon)\, p_c + \frac{\epsilon}{C}, \quad \epsilon = 0.001"),
+            Heading("A row is never its own neighbour"),
+            Para(
+                "A row that is both scored and in the support is scored without itself: left out of its "
+                "neighbours, and out of its own class's mean. So the support may include the tuning rows -- "
+                "support *train, val* tuned on *val* is a leave-one-out cross-validation of the rule. The "
+                "k-means sub-centres are the exception: they are fitted with every support row, so a tuning row "
+                "in the support makes that rule's tuning objective slightly optimistic, and the tab says so."
+            ),
+            Para(
+                "The support may never share a row with the evaluated rows: their labels would vote for each "
+                "other. That is refused, as is a rule when an evaluated or tuning row has no embedding -- the "
+                "rule cannot score it, and nothing is guessed in its place."
+            ),
+            Heading("Tuning, comparing"),
+            Para(
+                "*Tune on the tuning rows* tries a grid of settings and keeps the one whose plain argmax "
+                "maximises the objective of the tab on the tuning rows; ties go to the lower log-loss. For the "
+                "two centre rules the temperature changes no decision, only the probabilities, so it is chosen "
+                "on the log-loss alone: what makes their confidence and calibration meaningful."
+            ),
+            Table(
+                headers=("Rule", "Grid"),
+                rows=(
+                    ("k nearest neighbours", "k in 1, 5, 10, 20, 50, 100; tau in 0.02, 0.05, 0.1, 0.2, 1; balanced or not"),
+                    ("Model + k nearest neighbours", "the same, and alpha in 0.25, 0.5, 0.75"),
+                    ("Nearest class mean, sub-centre", "tau in 0.01 to 1; the number of centres is kept as typed"),
+                ),
+                weights=(3, 7),
+            ),
+            Para(
+                "*Compare the rules* tunes every rule on the same support and scores each on the evaluated "
+                "rows, beside the network's own scores -- the nearest class mean is the baseline to beat: a "
+                "k-NN that does no better than it adds nothing a prototype does not. *Use* switches the tab to "
+                "a row's rule."
+            ),
+            Callout(CALLOUT_TIP, "Applied to the workspace", (
+                Para(
+                    "Every tab then reads the experiment with the rule's probabilities: its confidence is the "
+                    "share of the (weighted) vote, so the Confidence tab's abstention -- refusing to answer "
+                    "below a confidence -- is a k-NN with rejection. The workspace stores the settings, not the "
+                    "scores: they are computed again from the embeddings when it opens."
+                ),
+            )),
+            Callout(CALLOUT_WARNING, "Not what the network outputs", (
+                Para(
+                    "A bias can be carried by the network's last layer; a support rule cannot. Deploying it "
+                    "means shipping the support's embeddings with the model and searching them for every crop."
+                ),
+            )),
+        ),
+        see_also=("decision-rule-support-collapse", "decision-rule", "decision-rule-pools"),
+        keywords=("knn", "k-nn", "nearest neighbours", "support", "gallery", "class mean", "ncm", "subcenter",
+                  "prototype", "leave-one-out", "non-parametric"),
+    ),
+
+    ManualPage(
+        id="decision-rule-support-collapse",
+        title="A support pulled onto its class centres",
+        summary=(
+            "Training pulls the rows a network learned from onto their class centre -- strongly so with a "
+            "margin loss such as ArcFace. Those rows then make a poor support: their votes say little more than "
+            "the class mean, and they sit where new crops rarely do."
+        ),
+        shown_in="Decision Rule tab (\"Check the support\")",
+        blocks=(
+            Heading("What is measured"),
+            Equation(
+                r"m = \frac{1}{n} \sum_i \cos\left(x_i, \mu_{y_i}^{(-i)}\right)",
+                where=((r"\mu_{y_i}^{(-i)}", "the support mean of the row's own class, the row itself left out"),),
+                note="For the support rows, then for the tuning and the evaluated rows.",
+            ),
+            Para(
+                "The tab flags a support whose rows sit more than 0.05 closer to their class mean than the "
+                "evaluated rows do. On the training rows of a network trained to convergence the gap can be "
+                "large: the network separated them, by construction, better than it separates anything else."
+            ),
+            Callout(CALLOUT_TIP, "What to do about it", (
+                Bullets((
+                    "Use rows the network did not train on as support -- the validation split, or labelled rows of the domain you deploy on -- and tune on part of them: support *val* is then tuned leave-one-out on *val*.",
+                    "Compare with the nearest class mean on the same support: when the k-NN does no better, the support is collapsed or the classes are unimodal.",
+                    "The comparison is the test, not the gap: a tight support that still beats the class mean is a good one.",
+                )),
+            )),
+        ),
+        see_also=("decision-rule-support", "decision-rule-pools"),
+        keywords=("neural collapse", "overfitting", "train features", "compactness", "support"),
+    ),
 )

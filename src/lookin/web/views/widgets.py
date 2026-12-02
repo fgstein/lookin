@@ -295,31 +295,34 @@ def group_tag(state, name: str) -> str:
 def rule_tag(state, name: str) -> str:
     """A badge after an experiment's name while a decision rule is applied
     to it (core/decision_rule.py): every number shown for it is then the
-    biased rule's -- in red when the biases were tuned on the evaluated
-    rows, whose numbers are then optimistic."""
-    from lookin.core.decision_rule import is_tuned_on_evaluation
+    rule's -- in red when it was tuned on the evaluated rows, whose numbers
+    are then optimistic. "support rule" when it scores from a support set
+    (core/support_rule.py) rather than the network's own scores."""
+    from lookin.core.decision_rule import describe_rule, is_tuned_on_evaluation, rule_support
 
     exp = state.experiments.get(name)
     rule = getattr(exp, "decision_rule", None)
     if not rule:
         return ""
     on_eval = is_tuned_on_evaluation(rule)
-    tip = ("Decision rule applied: read with per-class biases tuned on the evaluated rows -- its numbers are "
-           "optimistic." if on_eval else
-           "Decision rule applied: read with per-class biases tuned on validation rows.")
+    what = describe_rule(rule)
+    tip = (f"Decision rule applied: read with {what}, tuned on the evaluated rows -- its numbers are optimistic."
+           if on_eval else f"Decision rule applied: read with {what}, tuned on validation rows.")
+    word = "support rule" if rule_support(rule) is not None else "biased"
     return (f'<span class="rule-tag{" on-eval" if on_eval else ""}" title="{h.e(tip)}">'
-            f'{"biased · tuned on test" if on_eval else "biased"}</span>')
+            f'{h.e(word)}{" · tuned on test" if on_eval else ""}</span>')
 
 
 def experiment_label(state, name: str) -> str:
     """An experiment's name as a dropdown shows it: with a word after it
     while a decision rule is applied (see rule_tag)."""
-    from lookin.core.decision_rule import is_tuned_on_evaluation
+    from lookin.core.decision_rule import is_tuned_on_evaluation, rule_support
 
     rule = getattr(state.experiments.get(name), "decision_rule", None)
     if not rule:
         return name
-    return f"{name} · biased{' (tuned on test)' if is_tuned_on_evaluation(rule) else ''}"
+    word = "support rule" if rule_support(rule) is not None else "biased"
+    return f"{name} · {word}{' (tuned on test)' if is_tuned_on_evaluation(rule) else ''}"
 
 
 def experiment_options(state, names) -> list:
