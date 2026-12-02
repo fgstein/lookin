@@ -125,7 +125,11 @@ class _Fit:
 @dataclass
 class _Out:
     """What the last evaluation drew."""
+    # The plain argmax on the same rows as `after`: ctx.before, or without
+    # the rows labelled with a class out of the decision.
+    before: Optional[ExperimentMetrics] = None
     after: Optional[ExperimentMetrics] = None
+    n_out_rows: int = 0
     objective_before: float = float("nan")
     objective_now: float = float("nan")
     objective_note: str = ""
@@ -149,6 +153,7 @@ class DecisionRuleView(RebuildView):
         self.objective = dr.OBJ_MACRO_F1
         self.excluded: set = set()      # labels left out of the objective
         self.locked: set = set()        # labels whose bias stays 0
+        self.out_of_decision: set = set()  # labels never predicted (background classes)
         self.bound_text = ""
         self.biases: dict = {}          # label -> bias being looked at
         self.metric = "f1"
@@ -194,11 +199,14 @@ class DecisionRuleView(RebuildView):
         method = dr.normalize_method(self.state.decision_method or {})
         self.excluded = set(method["excluded"]) & labels
         self.locked = set(method["locked"]) & labels
+        self.out_of_decision = set(method["out_of_decision"]) & labels
         self.fit = None
         self.sweep_class = None
         exp = self.state.experiments.get(name) if name else None
         rule = exp.decision_rule if exp is not None else None
         self.biases = self._biases_from_rule(exp, rule) if rule else {}
+        if rule:
+            self.out_of_decision = set(dr.record_out_labels(rule)) & labels
 
     @staticmethod
     def _biases_from_rule(exp, rule) -> dict:
@@ -296,7 +304,11 @@ class DecisionRuleView(RebuildView):
             except ValueError:
                 bound = None
         return dr.TuningSpec(objective=self.objective, classes=classes, locked=tuple(sorted(self.locked)),
-                             max_abs_bias=bound or None)
+                             max_abs_bias=bound or None, out_of_decision=self._out_labels(labels))
+
+    def _out_labels(self, labels: list) -> tuple:
+        """The classes out of the decision, in column order."""
+        return tuple(str(l) for l in labels if str(l) in self.out_of_decision)
 
     def _evaluate(self) -> None:
         """Everything that depends on the biases: the evaluated rows after
@@ -311,9 +323,17 @@ class DecisionRuleView(RebuildView):
         if ctx.eval_problem is not None:
             biases = self._bias_vector(ctx.labels)
             self.set_progress("Scoring the evaluated rows with the biases...")
+            out_labels = self._out_labels(ctx.labels)
             after_frame = dr.apply_to_frame(ctx.eval_frame, ctx.label_col, ctx.score_cols, ctx.labels,
-                                            ctx.eval_problem.space, biases)
+                                            ctx.eval_problem.space, biases, out_labels)
             out.after = compute_metrics(name, after_frame, ctx.label_col, ctx.score_cols, exp.class_labels)
+            out.before = ctx.before
+            if out_labels:
+                # The plain argmax on the same rows: those labelled with a class
+                # out of the decision have no right answer among the others.
+                kept = dr.drop_out_rows(ctx.eval_frame, ctx.label_col, out_labels)
+                out.n_out_rows = len(ctx.eval_frame) - len(kept)
+                out.before = compute_metrics(name, kept, ctx.label_col, ctx.score_cols, exp.class_labels)
             if ctx.tuning_problem is not None:
                 try:
                     spec = self._spec()
@@ -324,7 +344,8 @@ class DecisionRuleView(RebuildView):
                     out.objective_note = str(ex)
         else:
             out.after = ctx.before
-        out.rows = self._table_rows(ctx, out.after)
+            out.before = ctx.before
+        out.rows = self._table_rows(ctx, out.before, out.after)
         self._resolve_focus(out.rows)
         self.out = out
         self.set_progress("Drawing...")
@@ -333,8 +354,8 @@ class DecisionRuleView(RebuildView):
         out.confusion = self._confusion_html(ctx, out.after)
         self.out = out
 
-    def _table_rows(self, ctx: _Context, after: ExperimentMetrics) -> list:
-        before_pc = ctx.before.per_class.set_index("label")
+    def _table_rows(self, ctx: _Context, before: ExperimentMetrics, after: ExperimentMetrics) -> list:
+        before_pc = before.per_class.set_index("label")
         after_pc = after.per_class.set_index("label")
         tuning_n = ({str(l): int(n) for l, n in zip(ctx.tuning_problem.labels, ctx.tuning_problem.n_true)}
                     if ctx.tuning_problem is not None else {})
@@ -374,7 +395,8 @@ class DecisionRuleView(RebuildView):
 
     def _bars_html(self, ctx: _Context, after: ExperimentMetrics) -> str:
         metric = self.metric if self.metric in METRIC_OPTIONS else "f1"
-        per_class = {BEFORE: ctx.before.per_class.set_index("label"), AFTER: after.per_class.set_index("label")}
+        per_class = {BEFORE: (self.out.before or ctx.before).per_class.set_index("label"),
+                     AFTER: after.per_class.set_index("label")}
         labels = [l for l in self._shown_labels(ctx.labels) if l in per_class[BEFORE].index]
         if not labels:
             return ""
@@ -387,14 +409,23 @@ class DecisionRuleView(RebuildView):
         problem = ctx.tuning_problem
         if problem is None or not ctx.usable:
             return ""
+        out_labels = self._out_labels(problem.labels)
+        try:
+            problem = dr.restrict(problem, out_labels)
+        except ValueError:
+            return ""
         names = [str(l) for l in problem.labels]
+        if self.sweep_class in out_labels:
+            self.sweep_class = None
         if self.sweep_class not in names:
             # The class the rule moves most, else the first one shown.
             shown = set(self._shown_labels(problem.labels))
-            moved = sorted((r for r in self.out.rows if r["label"] in shown and r["change"] == r["change"]),
+            moved = sorted((r for r in self.out.rows if r["label"] in shown and r["change"] == r["change"]
+                            and r["label"] not in out_labels),
                            key=lambda r: -r["change"])
             self.sweep_class = moved[0]["label"] if moved and moved[0]["change"] > 0 else (
-                next(iter(self._shown_labels(problem.labels)), names[0]))
+                next((l for l in self._shown_labels(problem.labels) if l not in out_labels),
+                     next(l for l in names if l not in out_labels)))
         label = self.sweep_class
         biases = self._bias_vector(problem.labels)
         spec = None
@@ -414,7 +445,7 @@ class DecisionRuleView(RebuildView):
         return fig_html(self.s, fig, f"Bias sweep -- {label}")
 
     def _confusion_html(self, ctx: _Context, after: ExperimentMetrics) -> str:
-        before_cm, after_cm = ctx.before.confusion, after.confusion
+        before_cm, after_cm = (self.out.before or ctx.before).confusion, after.confusion
         if before_cm.empty:
             return ""
         focus = self._focus if self.class_focus.many else None
@@ -518,6 +549,21 @@ class DecisionRuleView(RebuildView):
             self.excluded = {str(l) for l in self.ctx.labels}
         self.rebuild(self._evaluate, clear_stale=False)
 
+    def on_out_of_decision(self, label="", value=False, **_):
+        """Put a class out of the decision (a background class): never
+        predicted, its rows left out of the tuning and the metrics."""
+        label = str(label)
+        if value:
+            if self.ctx is not None and len(self.out_of_decision | {label}) >= len(self.ctx.labels):
+                self.message = "At least one class has to stay in the decision."
+                return
+            self.out_of_decision.add(label)
+        else:
+            self.out_of_decision.discard(label)
+        self.message = ""
+        self.fit = None
+        self.rebuild(self._evaluate, clear_stale=False)
+
     def on_lock(self, label="", value=False, **_):
         if value:
             self.locked.add(str(label))
@@ -559,6 +605,8 @@ class DecisionRuleView(RebuildView):
         exp = self.state.experiments.get(self.experiment or "")
         if exp is not None and exp.decision_rule:
             self.biases = self._biases_from_rule(exp, exp.decision_rule)
+            labels = {str(l) for l in exp.class_labels[: len(exp.score_cols)]}
+            self.out_of_decision = set(dr.record_out_labels(exp.decision_rule)) & labels
             self.fit = None
             self.rebuild(self._evaluate, clear_stale=False)
 
@@ -586,7 +634,7 @@ class DecisionRuleView(RebuildView):
         return dr.normalize_method({
             "tune_on": self.pool, "split_column": self.split_column, "split_value": self.split_value,
             "objective": self.objective, "excluded": sorted(self.excluded), "locked": sorted(self.locked),
-            "max_abs_bias": bound})
+            "max_abs_bias": bound, "out_of_decision": sorted(self.out_of_decision)})
 
     def _adopt_method(self, method: dict) -> None:
         method = dr.normalize_method(method)
@@ -704,7 +752,8 @@ class DecisionRuleView(RebuildView):
             split_value=self.split_value if self.pool == dr.POOL_VAL else "",
             n_rows=ctx.tuning_problem.n_rows if ctx.tuning_problem is not None else 0,
             objective=self.objective, classes=spec.classes, locked=spec.locked, max_abs_bias=spec.max_abs_bias,
-            objective_before=self.out.objective_before, objective_after=self.out.objective_now)
+            objective_before=self.out.objective_before, objective_after=self.out.objective_now,
+            out_of_decision=spec.out_of_decision)
 
     def on_apply(self, **_):
         ctx = self.ctx
@@ -915,6 +964,8 @@ class DecisionRuleView(RebuildView):
                 '<th class="num" title="Rows of this class among the evaluated rows">Evaluated rows</th>'
                 '<th title="Whether this class\'s F1 counts in the objective">In objective</th>'
                 '<th title="Keep this class\'s bias at 0">Lock at 0</th>'
+                '<th title="A background class: never predicted, the rule decides among the other classes, '
+                'and the rows labelled with it are left out of the tuning and of the metrics">Out of the decision</th>'
                 '<th class="num">Bias</th><th class="num">F1 before</th><th class="num">F1 after</th>'
                 '<th class="num">Change</th></tr>')
         body = []
@@ -922,14 +973,16 @@ class DecisionRuleView(RebuildView):
             label = r["label"]
             if label not in shown:
                 continue
-            locked = label in self.locked
-            counted = (label not in self.excluded) or not subset
+            out = label in self.out_of_decision
+            locked = label in self.locked or out
+            counted = ((label not in self.excluded) or not subset) and not out
             bias = 0.0 if locked else self.biases.get(label, 0.0)
             body.append(
                 f'<tr><td><b>{h.e(label)}</b></td>'
                 f'<td class="num">{r["n_tuning"]:,}</td><td class="num">{r["support"]:,}</td>'
-                f'<td>{h.checkbox("", counted, change=self.c("in_objective", label=label), disabled=not subset)}</td>'
-                f'<td>{h.checkbox("", locked, change=self.c("lock", label=label))}</td>'
+                f'<td>{h.checkbox("", counted, change=self.c("in_objective", label=label), disabled=not subset or out)}</td>'
+                f'<td>{h.checkbox("", locked, change=self.c("lock", label=label), disabled=out)}</td>'
+                f'<td>{h.checkbox("", out, change=self.c("out_of_decision", label=label))}</td>'
                 f'<td class="num">{h.text_input(f"{bias:.4g}", width=80, change=self.c("bias", label=label), disabled=locked, mono=True)}</td>'
                 f'<td class="num">{_fmt(r["f1_before"])}</td><td class="num">{_fmt(r["f1_after"])}</td>'
                 f'<td class="num">{_delta(r["f1_after"], r["f1_before"])}</td></tr>')
@@ -939,7 +992,7 @@ class DecisionRuleView(RebuildView):
                 f'+0.7 roughly doubles how much the class is favoured.</i></div>')
 
     def _summary_html(self, ctx: _Context) -> str:
-        before, after = ctx.before, self.out.after
+        before, after = self.out.before or ctx.before, self.out.after
         if after is None:
             return ""
         rows = "".join(
@@ -962,7 +1015,8 @@ class DecisionRuleView(RebuildView):
         applied = exp is not None and exp.decision_rule is not None
         same = applied and np.allclose(
             self._bias_vector(ctx.labels),
-            np.array([float(exp.decision_rule["biases"].get(str(c), 0.0)) for c in ctx.score_cols]), atol=1e-9)
+            np.array([float(exp.decision_rule["biases"].get(str(c), 0.0)) for c in ctx.score_cols]), atol=1e-9
+        ) and set(dr.record_out_labels(exp.decision_rule)) == set(self._out_labels(ctx.labels))
         apply_label = "Applied" if same else ("Apply these biases instead" if applied else "Apply to the workspace")
         actions = (h.button(apply_label, act_attr=self.a("apply"), kind="primary" if not same else "",
                             icon_name="check", disabled=same or not ctx.usable or self.running,
@@ -972,5 +1026,13 @@ class DecisionRuleView(RebuildView):
                               title="The biases, keyed by score column, and how they were obtained"))
         body = (f'<div class="row-wrap" style="align-items:flex-start;gap:24px">'
                 f'<div style="flex:1 1 360px">{table}</div><div style="flex:1 1 300px">{reference}</div></div>')
-        return h.section("On the evaluated rows", body, manual="decision-rule", right=actions,
-                         sub=f"{ctx.eval_problem.n_rows:,} rows -- the ones every tab uses.")
+        out_labels = self._out_labels(ctx.labels)
+        if out_labels:
+            body = h.banner(
+                f"Out of the decision: {', '.join(out_labels)}. The rule decides among the other classes only, "
+                f"and the {self.out.n_out_rows:,} evaluated row(s) labelled with one of them are left out of both "
+                f"columns. The other tabs still count those rows once the rule is applied.", "info") + body
+        n_rows = ctx.eval_problem.n_rows - self.out.n_out_rows
+        return h.section("On the evaluated rows", body, manual="decision-rule-out", right=actions,
+                         sub=f"{n_rows:,} rows -- the ones every tab uses"
+                             f"{', less those labelled out of the decision' if out_labels else ''}.")

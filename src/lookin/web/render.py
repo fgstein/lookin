@@ -35,6 +35,7 @@ TABS = (
     ("prototypes", "Prototypes", "Representations"),
     ("cleaning", "Cleaning", "Curate"),
     ("notes", "Notes", "Write"),
+    ("scope", "Export to Scope", "Deliver"),
 )
 TAB_KEYS = [t[0] for t in TABS]
 TAB_TITLES = {t[0]: t[1] for t in TABS}

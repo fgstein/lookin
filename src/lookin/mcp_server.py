@@ -59,6 +59,9 @@ dataset's validation rows and scored on the evaluated ones; apply_decision_rule 
 the experiment that way everywhere, revert_decision_rule undoes it. While one is applied, every answer
 about that experiment says so in its warnings.
 
+Scope (an object-detection evaluation tool) reads one prediction file per image; check_scope_export and
+export_to_scope write an experiment's decisions back into such files, boxes untouched, so Scope reads them.
+
 apply_decision_method fits one method to several experiments at once (each on its own rows) and can make the
 workspace fit it to every experiment as it loads; get_metrics(decision_rules='both') shows every experiment
 with and without its rule. evaluate answers "what if" -- other biases, a subset of crops, reviewed labels --
@@ -321,6 +324,10 @@ Classes = Annotated[list[str] | None, Field(description=(
     "macro_f1 and weighted_f1 only: the classes whose F1 counts in the objective. Omit for every class. "
     "A class left out may lose much of its F1 -- leave it out only when it does not matter."))]
 Locked = Annotated[list[str] | None, Field(description="Classes whose bias stays 0.")]
+OutOfDecision = Annotated[list[str] | None, Field(description=(
+    "Background classes ('nothing here', false alarm) put out of the decision: never predicted, the rule "
+    "decides among the other classes, and rows labelled with them are left out of the tuning and the numbers. "
+    "Omit for none."))]
 MaxAbsBias = Annotated[float | None, Field(description="No bias goes past this, either way. Omit for no bound.",
                                            gt=0)]
 TuneOn = Annotated[str, Field(description=(
@@ -345,6 +352,7 @@ def tune_decision_rule(
     split_column: SplitColumn = "",
     split_value: SplitValue = "val",
     top: Top = agent_tools.DEFAULT_TOP,
+    out_of_decision: OutOfDecision = None,
 ) -> str:
     """Find one bias per class that, added to the experiment's log-scores before the argmax
     (prediction = argmax_c(log p_c + b_c)), maximises an objective -- the deployable way to favour rare
@@ -354,9 +362,11 @@ def tune_decision_rule(
     with the biases, per-class F1 changes, and the one-vs-rest F1-max and AP as a ceiling no such rule
     reaches. With tune_on='test', also cross_fit: the objective fitted on half the rows and scored on
     the other half, which measures the optimism. Biases are defined up to a common constant: one class
-    (reference_class) stays 0. Changes nothing; apply_decision_rule makes the workspace use them."""
+    (reference_class) stays 0. With out_of_decision (background classes), the rule decides among the
+    other classes only, and rows labelled background are left out of the tuning and of every number.
+    Changes nothing; apply_decision_rule makes the workspace use them."""
     return _run(agent_tools.tune_decision_rule, workspace_id, experiment, objective, classes, locked,
-                max_abs_bias, tune_on, split_column, split_value, top)
+                max_abs_bias, tune_on, split_column, split_value, top, out_of_decision)
 
 
 def get_confidence(workspace_id: WorkspaceId, experiment: OneOrMany = "", experiments: Experiments = None) -> str:
@@ -851,15 +861,17 @@ def apply_decision_rule(
     classes: Classes = None,
     locked: Locked = None,
     max_abs_bias: MaxAbsBias = None,
+    out_of_decision: OutOfDecision = None,
 ) -> str:
     """Make the workspace read an experiment as if its network carried per-class biases on its logits:
     its scores become softmax(log p + b) in every tab, chart, report and tool, and it shows a badge
     saying so. Records the rows the biases were tuned on (pass the same tune_on, split_column,
     split_value, objective and classes as the tune_decision_rule call they came from: the tuning rows
-    are read again to check them and to record the objective). Replaces a rule already applied;
-    revert_decision_rule undoes it."""
+    are read again to check them and to record the objective). With out_of_decision, those classes get
+    probability 0 everywhere (bias -inf) and the others are renormalised; give no bias for them.
+    Replaces a rule already applied; revert_decision_rule undoes it."""
     return _run(actions.apply_decision_rule, workspace_id, name, biases, tune_on, split_column, split_value,
-                objective, classes, locked, max_abs_bias)
+                objective, classes, locked, max_abs_bias, out_of_decision)
 
 
 def revert_decision_rule(workspace_id: WorkspaceId, name: ExperimentName) -> str:
@@ -1285,13 +1297,103 @@ def apply_decision_method(
     on_load: Annotated[bool | None, Field(description=(
         "Also fit and apply this method to every experiment loaded from now on that has no rule (true), or stop "
         "doing so (false). Omit to leave it as it is."))] = None,
+    out_of_decision: OutOfDecision = None,
 ) -> str:
     """Fit the same decision-rule method -- tuning rows, objective, classes -- to several experiments, each on
     its own rows (each gets biases of its own: the same biases would not suit another network), and apply it:
     every tool then reads them through their rule. The method becomes the workspace's. A class an experiment
     does not have is ignored for it. revert_decision_rule undoes one experiment's rule."""
     return _run(actions.apply_decision_method, workspace_id, experiments, objective, excluded, locked, max_abs_bias,
-                tune_on, split_column, split_value, on_load)
+                tune_on, split_column, split_value, on_load, out_of_decision)
+
+
+ScopePool = Annotated[str, Field(description=(
+    "Path of the pool CSV on the machine running Lookin: one row per detection, with columns uuid (the crop "
+    "id the experiment's results use), img (its image), index (its line in that image's prediction file, 0 = "
+    "first after the header), tlx, tly, brx, bry (its box) and score (the detector's). A prediction file "
+    "carries no id: this is what joins a crop to its line."))]
+ScopeOutRoot = Annotated[str, Field(description=(
+    "Folder on the machine running Lookin the export is written under: <out_root>/<name>/ and "
+    "<out_root>/abspaths_<name>.txt."))]
+ScopeName = Annotated[str, Field(description=(
+    "Name of the export: its folder. Omit for the experiment's name. An existing folder or list of that name "
+    "is never overwritten: the export is refused."))]
+ScopeTree = Annotated[str, Field(description=(
+    "The detector's prediction files to transform: a folder (every file with `extension` under it) or a "
+    "text list of their paths (order kept). Omit to rebuild one file per image from the pool."))]
+ScopeMode = Annotated[Literal["classes_only", "reject"], Field(description=(
+    "'classes_only': the detector decides what is an object, the classifier only names it -- score stays the "
+    "detector's, class columns are the object classes renormalised to sum to 1. 'reject': the classifier may "
+    "say there is nothing -- score = detector score x (1 - P(background)), a soft rejection Scope's "
+    "confidence threshold applies; no line is ever removed."))]
+ScopeBackground = Annotated[list[str] | None, Field(description=(
+    "The experiment's classes that mean 'no object' (e.g. background, FA): never written as a column."))]
+ScopeMapping = Annotated[dict[str, str] | None, Field(description=(
+    "Model class -> output class written in its place; classes sharing an output class have their "
+    "probabilities summed. A class not given keeps its own name."))]
+ScopeMappingCsv = Annotated[str, Field(description=(
+    "Optional path of a 'class,out_class' CSV (out_class 'background' marks a background class), read before "
+    "`mapping` and `background`, which override it."))]
+
+
+def check_scope_export(
+    workspace_id: WorkspaceId,
+    experiment: ExperimentName,
+    pool: ScopePool,
+    out_root: ScopeOutRoot = "",
+    name: ScopeName = "",
+    tree: ScopeTree = "",
+    extension: Annotated[str, Field(description="Extension of the prediction files.")] = ".out",
+    id_column: Annotated[str, Field(description="The pool's id column.")] = "uuid",
+    split_column: Annotated[str, Field(description="Keep only pool rows where this column ...")] = "",
+    split_value: Annotated[str, Field(description="... equals this value.")] = "",
+    mode: ScopeMode = "classes_only",
+    background: ScopeBackground = None,
+    mapping: ScopeMapping = None,
+    mapping_csv: ScopeMappingCsv = "",
+    decimals: Annotated[int, Field(description="Decimals of the written scores.", ge=1, le=10)] = 4,
+    abspaths_prefix: Annotated[str, Field(description=(
+        "Root written in the file list instead of out_root, for a consumer that mounts the data elsewhere."))] = "",
+) -> str:
+    """Plan an export of one experiment to Scope, the object-detection evaluation tool, and write nothing.
+    A detector wrote one prediction file per image ('tlx,tly,brx,bry,score,<class>,...', one line per
+    detection); each detection was cropped and classified into this experiment. The export would write the
+    same files, same lines in the same order, boxes untouched, with the experiment's class probabilities --
+    as Lookin reads it, decision rule applied -- in place of the class columns, so Scope (which names a box
+    after its highest class column) reads Lookin's decision. Answers what would block the export (a detection
+    with no prediction, a tree line the pool does not know, a box that differs, an existing output...), the
+    warnings, the counts, the written columns, what the score means in this mode, and accuracy/macro F1 on the
+    labelled crops as the rule decides and as Scope will read it."""
+    return _run(agent_tools.check_scope_export, workspace_id, experiment, pool, out_root, name, tree, extension, id_column,
+                split_column, split_value, mode, background, mapping, mapping_csv, decimals, abspaths_prefix)
+
+
+def export_to_scope(
+    workspace_id: WorkspaceId,
+    experiment: ExperimentName,
+    pool: ScopePool,
+    out_root: ScopeOutRoot,
+    name: ScopeName = "",
+    tree: ScopeTree = "",
+    extension: Annotated[str, Field(description="Extension of the prediction files.")] = ".out",
+    id_column: Annotated[str, Field(description="The pool's id column.")] = "uuid",
+    split_column: Annotated[str, Field(description="Keep only pool rows where this column ...")] = "",
+    split_value: Annotated[str, Field(description="... equals this value.")] = "",
+    mode: ScopeMode = "classes_only",
+    background: ScopeBackground = None,
+    mapping: ScopeMapping = None,
+    mapping_csv: ScopeMappingCsv = "",
+    decimals: Annotated[int, Field(description="Decimals of the written scores.", ge=1, le=10)] = 4,
+    abspaths_prefix: Annotated[str, Field(description=(
+        "Root written in the file list instead of out_root, for a consumer that mounts the data elsewhere."))] = "",
+) -> str:
+    """Write the export check_scope_export plans (same arguments): the prediction files under
+    <out_root>/<name>/, abspaths_<name>.txt beside it, SOURCE.md and class_mapping.csv inside it, then read
+    it all back to check it. Refuses -- writing nothing -- with every reason when anything would block it;
+    an existing export of that name is never overwritten. Call check_scope_export first and show the user its
+    warnings and what the score means."""
+    return _run(agent_tools.export_to_scope, workspace_id, experiment, pool, out_root, name, tree, extension, id_column,
+                split_column, split_value, mode, background, mapping, mapping_csv, decimals, abspaths_prefix)
 
 
 def write_note(
@@ -1318,7 +1420,7 @@ READ_TOOLS = (
     compare_embedding_spaces, find_neighbours_across, plot_embedding_comparison, get_class_separability,
     list_saved_views,
     list_datasets, get_dataset, get_dataset_stats, compare_datasets, find_dataset_issues, get_dataset_rows,
-    evaluate, get_metric_uncertainty, list_notes, read_note,
+    evaluate, get_metric_uncertainty, list_notes, read_note, check_scope_export,
 )
 WRITE_TOOLS = (
     generate_report, create_workspace, update_workspace, duplicate_workspace, delete_workspace, rename_group,
@@ -1330,7 +1432,7 @@ WRITE_TOOLS = (
     export_workspace, import_workspace, record_review_decisions, undo_review_batch, create_review_version,
     export_reviewed_dataset, write_notes, regenerate_notes_recap, set_embedding_comparison,
     rename_saved_view, delete_saved_view,
-    export_predictions, export_embeddings, apply_decision_method, write_note,
+    export_predictions, export_embeddings, apply_decision_method, write_note, export_to_scope,
 )
 TOOLS = READ_TOOLS + WRITE_TOOLS
 DESTRUCTIVE_TOOLS = (delete_workspace, delete_snapshot, remove_experiment, undo_review_batch, delete_saved_view)

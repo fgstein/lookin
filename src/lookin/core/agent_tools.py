@@ -695,25 +695,32 @@ def tune_decision_rule(workspace_id: str, experiment: str, objective: str = dr.O
                        classes: list | None = None, locked: list | None = None,
                        max_abs_bias: float | None = None, tune_on: str = dr.POOL_VAL,
                        split_column: str = "", split_value: str = dr.DEFAULT_VAL_VALUE,
-                       top: int = DEFAULT_TOP) -> dict:
+                       top: int = DEFAULT_TOP, out_of_decision: list | None = None) -> dict:
     """The Decision Rule tab's Compute: the per-class biases maximising
     `objective` on the tuning rows, and what they do to the evaluated rows.
-    Changes nothing -- apply_decision_rule does."""
+    `out_of_decision`: background classes never predicted, their rows left
+    out (decision_rule.restrict). Changes nothing -- apply_decision_rule does."""
     with _lock:
         entry = _entry(workspace_id)
         name = _experiment_name(entry, experiment)
         state = entry.loaded.state
         cols = state.dataset.columns if state.dataset is not None else None
         su = dr.setup(state, name, tune_on, split_column, split_value)
+        exp = state.experiments[name]
+        labels = su.tuning_problem.labels
+        unknown = sorted(set(map(str, out_of_decision or ())) - set(map(str, labels)))
+        if unknown:
+            raise ValueError(f"out_of_decision names class(es) {name!r} does not have: {', '.join(unknown)}.")
+        out_labels = dr.check_out_of_decision(labels, out_of_decision or ())
         spec = dr.TuningSpec(objective=objective, classes=tuple(classes) if classes else None,
-                             locked=tuple(locked or ()), max_abs_bias=max_abs_bias)
+                             locked=tuple(locked or ()), max_abs_bias=max_abs_bias, out_of_decision=out_labels)
         result = dr.fit_biases(su.tuning_problem, spec)
         cross = dr.cross_fit(su.tuning_problem, spec, in_sample=result.objective_after) \
             if tune_on == dr.POOL_TEST else None
-        exp = state.experiments[name]
-        before = compute_metrics(name, su.eval_frame, cols.label_col, exp.score_cols, exp.class_labels)
+        eval_rows = dr.drop_out_rows(su.eval_frame, cols.label_col, out_labels)
+        before = compute_metrics(name, eval_rows, cols.label_col, exp.score_cols, exp.class_labels)
         after_frame = dr.apply_to_frame(su.eval_frame, cols.label_col, exp.score_cols, su.eval_problem.labels,
-                                        su.eval_problem.space, result.biases)
+                                        su.eval_problem.space, result.biases, out_labels)
         after = compute_metrics(name, after_frame, cols.label_col, exp.score_cols, exp.class_labels)
         out = _context(entry, "decision")
         out["warnings"] += list(su.pool.warnings)
@@ -734,7 +741,9 @@ def tune_decision_rule(workspace_id: str, experiment: str, objective: str = dr.O
         per_class.sort(key=lambda r: -abs(r["f1_change"] or 0.0))
         out.update(
             experiment=name, tuned_on=tune_on,
-            tuning_rows=su.tuning_problem.n_rows, evaluated_rows=su.eval_problem.n_rows,
+            tuning_rows=result.n_rows, evaluated_rows=len(eval_rows),
+            out_of_decision=list(out_labels) or None,
+            evaluated_rows_left_out=(len(su.eval_frame) - len(eval_rows)) or None,
             split_column=su.pool.split_column or None, split_value=su.pool.split_value or None,
             score_space=su.eval_problem.space, objective=objective,
             objective_on_tuning_rows={"all_biases_zero": result.objective_before, "fitted": result.objective_after},
@@ -1735,3 +1744,85 @@ def read_note(key: str, expand: bool = True) -> dict:
         "open_url": links.link(note.id, tab="notes") if kind == wiki.KIND_WORKSPACE else links.link(),
         "warnings": [],
     })
+
+
+# ---- export to Scope (core/detection_export.py) ------------------------------------------
+
+def _scope_spec(pool: str, out_root: str, name: str, tree: str, extension: str, id_column: str,
+                split_column: str, split_value: str, mode: str, background: list | None,
+                mapping: dict | None, mapping_csv: str, decimals: int, abspaths_prefix: str):
+    from lookin.core import detection_export as de
+
+    targets, bg = dict(mapping or {}), list(background or [])
+    if mapping_csv:
+        from_file, bg_file = de.read_mapping_csv(mapping_csv)
+        targets = {**from_file, **targets}
+        bg = sorted(set(bg) | set(bg_file))
+    return de.ExportSpec(pool_path=pool, out_root=out_root, name=name, tree_path=tree,
+                         extension=extension or de.DEFAULT_EXTENSION, id_column=id_column or "uuid",
+                         split_column=split_column, split_value=split_value, mode=mode,
+                         background=tuple(bg), targets=targets, decimals=decimals,
+                         abspaths_prefix=abspaths_prefix)
+
+
+def _scope_out(entry, plan, result=None) -> dict:
+    from lookin.core import detection_export as de
+
+    out = _context(entry, "scope")
+    out["warnings"] += list(plan.warnings)
+    summary = plan.summary
+    out.update(
+        experiment=plan.experiment, mode=plan.spec.mode, score_meaning=de.score_meaning(plan.spec.mode),
+        can_write=plan.ok, blocking=plan.blocking or None, notes=plan.notes or None,
+        written_columns=plan.columns or None,
+        background_classes=list(plan.mapping.background) if plan.mapping else None,
+        class_mapping=dict(plan.mapping.targets) if plan.mapping else None,
+        counts=plan.counts or None, folder=str(plan.folder), file_list=str(plan.list_path),
+        decision_rule=bool(plan.rule),
+        decisions=None if summary is None else {
+            "rows": summary.rows, "note": summary.note,
+            "as_the_rule_decides": {"accuracy": summary.accuracy_lookin, "macro_f1": summary.macro_f1_lookin},
+            "as_scope_reads_it": {"accuracy": summary.accuracy_delivered, "macro_f1": summary.macro_f1_delivered},
+        })
+    if result is not None:
+        out.update(written=True, verified=result.verified, problems_after_writing=result.problems or None,
+                   files=result.files, lines=result.lines, rounding_ties=result.rounding_ties or None)
+    return _clean(out)
+
+
+def check_scope_export(workspace_id: str, experiment: str, pool: str, out_root: str = "", name: str = "",
+                       tree: str = "", extension: str = ".out", id_column: str = "uuid", split_column: str = "",
+                       split_value: str = "", mode: str = "classes_only", background: list | None = None,
+                       mapping: dict | None = None, mapping_csv: str = "", decimals: int = 4,
+                       abspaths_prefix: str = "") -> dict:
+    """The Export to Scope tab's Check: plan the export and write nothing."""
+    from lookin.core import detection_export as de
+
+    with _lock:
+        entry = _entry(workspace_id)
+        exp_name = _experiment_name(entry, experiment)
+        spec = _scope_spec(pool, out_root, name or exp_name, tree, extension, id_column, split_column, split_value,
+                           mode, background, mapping, mapping_csv, decimals, abspaths_prefix)
+        plan, _ = de.export_experiment(entry.loaded.state, exp_name, spec, write=False)
+        return _scope_out(entry, plan)
+
+
+def export_to_scope(workspace_id: str, experiment: str, pool: str, out_root: str, name: str = "",
+                    tree: str = "", extension: str = ".out", id_column: str = "uuid", split_column: str = "",
+                    split_value: str = "", mode: str = "classes_only", background: list | None = None,
+                    mapping: dict | None = None, mapping_csv: str = "", decimals: int = 4,
+                    abspaths_prefix: str = "") -> dict:
+    """The Export to Scope tab's Write: plan, and write when nothing blocks.
+    Refuses (raises) with every reason when something does."""
+    from lookin.core import detection_export as de
+
+    with _lock:
+        entry = _entry(workspace_id)
+        exp_name = _experiment_name(entry, experiment)
+        spec = _scope_spec(pool, out_root, name or exp_name, tree, extension, id_column, split_column, split_value,
+                           mode, background, mapping, mapping_csv, decimals, abspaths_prefix)
+        plan, _ = de.export_experiment(entry.loaded.state, exp_name, spec, write=False)
+        if plan.blocking:
+            raise ValueError("Nothing was written. " + " ".join(plan.blocking))
+        result = de.write_export(plan)
+        return _scope_out(entry, plan, result)

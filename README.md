@@ -560,6 +560,43 @@ settings change.
 The folders, patterns, columns and experiments are kept in
 `~/.config/lookin/datasets.json`.
 
+## Export to Scope: decisions back into the detection files
+
+When the crops of an experiment were cut out of a detector's output -- one
+Scope prediction file per image, `tlx,tly,brx,bry,score,<class>,...`, one
+line per detection -- the **Export to Scope** tab writes the same files
+again, the same lines in the same order and every box exactly as it was,
+with the experiment's class columns (decision rule applied) in place of the
+detector's. Scope names each box after its highest class column, so it
+reads Lookin's decision.
+
+- A **pool CSV** (`uuid, img, index, tlx, tly, brx, bry, score`, one row per
+  detection, written when the crops were cut) joins each crop to its line:
+  a prediction file carries no id. The tree to transform is a folder of
+  prediction files or a list of them; without one, the files are rebuilt
+  from the pool.
+- **Classes**: tick the background classes (never written), and give each
+  other class the column it is written in -- classes sharing one are
+  summed. A `class,out_class` CSV loads and saves the mapping.
+- **Mode**: `classes_only` keeps the detector's score and renormalises the
+  object classes (no detection is lost); `reject` writes
+  `score x (1 - P(background))`, a soft rejection Scope's confidence
+  threshold applies.
+- Anything that would make a line lie (a detection with no prediction, a
+  line the pool does not know, a box that differs) stops the export with
+  the reason; an existing export is never overwritten. What is written is
+  read back and checked.
+
+The Decision Rule tab can put the background classes **out of the
+decision**, so the rule is tuned for -- and measured as -- what Scope will
+read. The same export from the command line, with a rule saved by the
+Decision Rule tab's "Export JSON":
+
+```bash
+lookin scope-export --results results.csv --pool pool.csv --tree /data/detections \
+    --out-root /data/generated --name modelA --class-map classes.csv --rule rule.json --check
+```
+
 ## AI agents: the MCP endpoint
 
 `lookin web` also serves an [MCP](https://modelcontextprotocol.io) endpoint

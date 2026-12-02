@@ -349,3 +349,64 @@ def test_the_search_reaches_the_brute_force_optimum_where_one_bias_at_a_time_doe
     one_at_a_time = dr.fit_biases(problem, dr.TuningSpec(objective=dr.OBJ_MACRO_F1, locked=("c0",),
                                                          pair_moves=False, prior_start=False, random_starts=0))
     assert one_at_a_time.objective_after < best - 1e-3  # what the pair moves are for
+
+
+# ---- classes out of the decision ---------------------------------------------------
+
+def _with_background(n: int = 900, seed: int = 3):
+    rng = np.random.default_rng(seed)
+    labels = ["small", "big", "armed", "background"]
+    y = rng.integers(0, 4, n)
+    logits = rng.normal(0, 1, (n, 4))
+    logits[np.arange(n), y] += 1.5
+    p = np.exp(logits)
+    p /= p.sum(axis=1, keepdims=True)
+    cols = ["c0", "c1", "c2", "c3"]
+    frame = pd.DataFrame(p, columns=cols)
+    frame["label"] = [labels[i] for i in y]
+    return frame, cols, labels
+
+
+def test_out_of_decision_never_predicts_the_class_and_drops_its_rows():
+    frame, cols, labels = _with_background()
+    problem = dr.prepare(frame, "label", cols, labels)
+    restricted = dr.restrict(problem, ("background",))
+    assert restricted.n_out_rows == int((frame["label"] == "background").sum())
+    assert restricted.n_rows == problem.n_rows - restricted.n_out_rows
+    assert not (dr.predict(restricted.logs, np.array([0, 0, 0, 50.0])) == 3).any()
+    result = dr.fit_biases(problem, dr.TuningSpec(out_of_decision=("background",)))
+    assert result.biases[3] == 0.0
+    assert result.reference != "background"
+    assert result.n_rows == restricted.n_rows
+
+
+def test_a_record_out_of_decision_applies_minus_infinity():
+    frame, cols, labels = _with_background()
+    problem = dr.prepare(frame, "label", cols, labels)
+    record = dr.make_record(cols, labels, [0.2, -0.1, 0.0, 3.0], problem.space, dr.POOL_VAL,
+                            out_of_decision=("background",))
+    assert record["out_of_decision"] == ["c3"] and record["biases"]["c3"] == 0.0
+    assert dr.record_out_labels(record) == ["background"]
+    biases = dr.check_record(record, cols, frame[cols].to_numpy())
+    assert biases[3] == -np.inf
+    scores = dr.biased_scores(frame[cols].to_numpy(), problem.space, biases)
+    assert np.allclose(scores[:, 3], 0.0) and np.allclose(scores.sum(axis=1), 1.0, atol=1e-5)
+    after = dr.apply_to_frame(frame, "label", cols, labels, problem.space, [0.2, -0.1, 0.0, 0.0], ("background",))
+    assert "background" not in set(after["predicted_label"]) and "background" not in set(after["label"])
+    # an older record, without the key, reads as before
+    del record["out_of_decision"]
+    assert np.isfinite(dr.check_record(record, cols, frame[cols].to_numpy())).all()
+
+
+def test_every_class_out_of_the_decision_is_refused():
+    frame, cols, labels = _with_background()
+    with pytest.raises(ValueError, match="every class"):
+        dr.restrict(dr.prepare(frame, "label", cols, labels), tuple(labels))
+
+
+def test_a_method_carries_its_classes_out_of_the_decision():
+    method = dr.normalize_method({"out_of_decision": ["background", "FA"]})
+    assert method["out_of_decision"] == ["FA", "background"]
+    spec = dr.spec_for(method, ["small", "background"])
+    assert spec.out_of_decision == ("background",)
+    assert "out of the decision" in dr.describe_method(method)

@@ -240,4 +240,47 @@ PAGES = (
         see_also=("decision-rule", "decision-rule-pools"),
         keywords=("apply to all", "batch", "several experiments", "method", "on load", "with and without"),
     ),
+    ManualPage(
+        id="decision-rule-out",
+        title="Classes out of the decision",
+        summary=(
+            "A background class -- \"nothing here\", a false alarm -- can be put out of the decision: the rule "
+            "then never predicts it and decides among the other classes only. It is what a consumer that only "
+            "reads the object classes does, so a rule meant for it should be tuned and measured that way."
+        ),
+        shown_in="Decision Rule tab (\"Out of the decision\" column, \"On the evaluated rows\"), Export to Scope tab",
+        blocks=(
+            Heading("What it does"),
+            Equation(
+                r"\hat{y} = \arg\max_{c \notin B} \; \left( \log p_c + b_c \right)",
+                where=(
+                    (r"B", "the classes out of the decision"),
+                    (r"b_c", "the bias of class $c$; a class of $B$ has none"),
+                ),
+                note="Equivalently, every class of B gets a bias of minus infinity.",
+            ),
+            Para(
+                "The scores the workspace then reads are $\\mathrm{softmax}(\\log p + b)$ with $b_c = -\\infty$ on "
+                "$B$: the classes of $B$ get 0 and the others are renormalised to sum to 1. A detection the network "
+                "found empty is thus named after its most likely object class."
+            ),
+            Heading("Which rows are counted"),
+            Para(
+                "A crop labelled with a class of $B$ has no right answer among the other classes. Those rows are "
+                "left out of the tuning and out of both columns of \"On the evaluated rows\" -- the plain argmax is "
+                "measured on the same rows, so the two stay comparable. The other tabs still count them once the "
+                "rule is applied, as errors of their class."
+            ),
+            Callout(CALLOUT_TIP, "Why not just leave the background in", (
+                Para(
+                    "Biases tuned with the background in the decision are partly spent beating it: a bias that "
+                    "lets a rare class win over background on ambiguous crops also takes crops from the other "
+                    "classes once the background is gone. Tuned out of the decision, the biases only arbitrate "
+                    "between the classes that will be delivered."
+                ),
+            )),
+        ),
+        see_also=("decision-rule", "scope-export-modes"),
+        keywords=("background", "false alarm", "reject", "out of the decision", "negative class", "objects only"),
+    ),
 )

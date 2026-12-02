@@ -87,6 +87,11 @@ Keys that are compared somewhere and must never be reworded:
   `agent.SECTIONS`, and the page's keys in `web/views/datasets.py`
   (`SORTS`, `GROUP_BY`, `TAB_INSTANCES`; the other tabs are keyed by the
   mapping's own column name)
+- the Export to Scope modes (`core/detection_export.py` `MODE_*`):
+  `classes_only`, `reject` -- MCP and `lookin scope-export` arguments,
+  written in SOURCE.md; the `out_class` value `background` of a class
+  mapping CSV; and the decision rule's `out_of_decision` key (in the rule
+  record and the method, both stored in workspaces)
 - class labels themselves come from the user's CSV: never translate or
   normalize them
 - manual page ids (`core/manual/pages_*.py`, e.g. `f1`, `roc-auc`): every
