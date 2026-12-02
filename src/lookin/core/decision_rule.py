@@ -26,6 +26,15 @@ row only depends on whether ``b_c`` is above ``u_i = max_{k != c}(s_ik + b_k)
 "argmax + bias" precision-recall curve of a class (class_sweep): the
 deployable counterpart of its one-vs-rest curve.
 
+Classes can be put out of the decision (background classes, "nothing
+here"): the rule then decides among the other classes only, as if their
+biases were -inf -- softmax gives them 0 and renormalises the rest. That is
+what a consumer reading only the object classes (Scope, through the
+detection export of core/detection_export.py) does with the scores, so the
+rule tuned and evaluated that way is the rule delivered. Rows labelled with
+such a class have no right answer among the others and are left out of the
+tuning and of the metrics (restrict, drop_out_rows).
+
 Biases are defined up to a common constant (adding the same value to every
 bias changes nothing). One class is therefore kept at 0: any class the user
 locks at 0, or else the class with the largest support in the tuning pool.
@@ -34,6 +43,14 @@ The tuning pool is the validation split, read from the dataset CSV
 (read_tuning_pool), or the evaluation pool itself when the user chooses so;
 check_pools() refuses a validation pool that shares a uuid with the
 evaluation pool.
+
+The scores the biases are added to are the network's own, or -- when a
+record carries "support" -- scores recomputed from the experiment's
+embeddings and a labelled support set (core/support_rule.py: k nearest
+neighbours, the model mixed with them, nearest class mean or sub-centre).
+Those are probabilities, so the same biases, sweep and fit apply to them
+unchanged; setup(support=...) reads the evaluated and tuning rows through
+them.
 """
 from __future__ import annotations
 
@@ -222,7 +239,8 @@ def biased_scores(scores: np.ndarray, space: str, biases: np.ndarray) -> np.ndar
     if space == SPACE_LOGIT:
         return (np.asarray(scores, dtype=np.float64) + biases).astype(np.float32)
     out = np.empty(scores.shape, dtype=np.float32)
-    weights = np.exp(biases - biases.max())
+    finite = biases[np.isfinite(biases)]
+    weights = np.exp(biases - (finite.max() if finite.size else 0.0))
     for start in range(0, len(scores), ROW_BLOCK):
         block = np.asarray(scores[start:start + ROW_BLOCK], dtype=np.float64)
         weighted = np.clip(block, 0.0, None) * weights
@@ -258,6 +276,8 @@ class Problem:
     y: np.ndarray                # (n,) column of the true class, -1 if it has none
     n_true: np.ndarray           # (k,) rows of each class
     labels_without_column: dict  # label -> rows whose class has no score column
+    out_of_decision: tuple = ()  # labels never predicted (restrict)
+    n_out_rows: int = 0          # rows dropped because their class is out of the decision
 
     @property
     def n_rows(self) -> int:
@@ -266,7 +286,8 @@ class Problem:
     def subset(self, rows: np.ndarray) -> "Problem":
         y = self.y[rows]
         return Problem(self.labels, self.space, self.logs[rows], y,
-                       np.bincount(y[y >= 0], minlength=len(self.labels)), self.labels_without_column)
+                       np.bincount(y[y >= 0], minlength=len(self.labels)), self.labels_without_column,
+                       self.out_of_decision, self.n_out_rows)
 
 
 def prepare(frame: pd.DataFrame, label_col: str, score_cols: list, labels_for_cols: list,
@@ -295,6 +316,58 @@ def prepare(frame: pd.DataFrame, label_col: str, score_cols: list, labels_for_co
                    {str(k): int(v) for k, v in without.items()})
 
 
+# ---- classes out of the decision --------------------------------------------------
+
+def check_out_of_decision(labels: list, out_of_decision) -> tuple:
+    """The labels of `out_of_decision` this experiment has, as strings, in
+    column order. Raises ValueError when it would leave no class to decide
+    among."""
+    wanted = {str(l) for l in (out_of_decision or ())}
+    names = [str(l) for l in labels]
+    out = tuple(l for l in names if l in wanted)
+    if out and len(out) == len(names):
+        raise ValueError("every class is out of the decision: there is nothing left to decide among")
+    return out
+
+
+def restrict(problem: Problem, out_of_decision) -> Problem:
+    """`problem` with the classes of `out_of_decision` never predicted (their
+    log-scores at -inf, whatever their bias) and the rows labelled with them
+    dropped: among the other classes, those rows have no right answer."""
+    out = check_out_of_decision(problem.labels, out_of_decision)
+    if not out or tuple(problem.out_of_decision) == out:
+        return problem
+    names = [str(l) for l in problem.labels]
+    columns = [names.index(l) for l in out]
+    logs = problem.logs.copy()
+    logs[:, columns] = -np.inf
+    keep = ~np.isin(problem.y, columns)
+    y = problem.y[keep]
+    return Problem(problem.labels, problem.space, logs[keep], y,
+                   np.bincount(y[y >= 0], minlength=len(problem.labels)), problem.labels_without_column,
+                   out, problem.n_out_rows + int((~keep).sum()))
+
+
+def drop_out_rows(frame: pd.DataFrame, label_col: str, out_of_decision) -> pd.DataFrame:
+    """The rows of a merged frame whose label is not out of the decision --
+    the rows the metrics of such a rule are computed on."""
+    out = {str(l) for l in (out_of_decision or ())}
+    if not out:
+        return frame
+    keep = ~frame[label_col].astype(str).isin(out).to_numpy()
+    return frame if keep.all() else frame[keep].reset_index(drop=True)
+
+
+def effective_biases(labels: list, biases, out_of_decision) -> np.ndarray:
+    """The biases as applied: -inf for the classes out of the decision."""
+    vector = np.asarray(biases, dtype=np.float64).copy()
+    out = set(check_out_of_decision(labels, out_of_decision))
+    for j, label in enumerate(labels):
+        if str(label) in out:
+            vector[j] = -np.inf
+    return vector
+
+
 # ---- objectives -----------------------------------------------------------------
 
 @dataclass
@@ -315,6 +388,8 @@ class TuningSpec:
     pair_moves: bool = True
     # Start from the class prior (logit adjustment) besides all-zero.
     prior_start: bool = True
+    # Labels never predicted: their bias stays 0 and means nothing (restrict).
+    out_of_decision: tuple = ()
 
 
 @dataclass
@@ -340,6 +415,10 @@ def _weights(problem: Problem, spec: TuningSpec) -> _Weights:
         if unknown:
             raise ValueError(f"no score column for: {', '.join(unknown)}")
         asked = np.array([str(l) in wanted for l in problem.labels])
+    # A class out of the decision has no row left (restrict): it is not
+    # "asked for but absent", it is not a class of this problem at all.
+    out = {str(l) for l in problem.out_of_decision}
+    asked &= np.array([str(l) not in out for l in problem.labels])
     present = problem.n_true > 0
     use = asked & present
     if not use.any():
@@ -380,8 +459,25 @@ def _objective(problem: Problem, weights: _Weights, pred: np.ndarray) -> float:
     return float((weights.w * _terms(tp, predicted, problem.n_true, weights.recall)).sum())
 
 
+def _without_out_classes(spec: TuningSpec, out: tuple) -> TuningSpec:
+    """`spec` with the classes out of the decision taken out of the
+    objective (they have no row left) and out of the locked list (they are
+    locked anyway)."""
+    if not out:
+        return spec
+    from dataclasses import replace
+
+    out = set(out)
+    classes = None if spec.classes is None else tuple(c for c in spec.classes if str(c) not in out)
+    return replace(spec, classes=classes, locked=tuple(l for l in spec.locked if str(l) not in out),
+                   out_of_decision=tuple(sorted(out)))
+
+
 def objective_value(problem: Problem, spec: TuningSpec, biases: np.ndarray) -> float:
-    """The objective of `spec` on `problem` under `biases`."""
+    """The objective of `spec` on `problem` under `biases` (restricted to the
+    classes in the decision, see restrict)."""
+    problem = restrict(problem, spec.out_of_decision)
+    spec = _without_out_classes(spec, problem.out_of_decision)
     return _objective(problem, _weights(problem, spec), predict(problem.logs, biases))
 
 
@@ -676,19 +772,26 @@ def fit_biases(problem: Problem, spec: TuningSpec, start: Optional[np.ndarray] =
     moving alone. The best end point over the starts is returned. The
     objective never decreases along an ascent; the result is the best
     point found, not a proven global optimum. `progress` gets (start,
-    starts, pass, steps done, steps in the pass)."""
+    starts, pass, steps done, steps in the pass). With classes out of the
+    decision (spec.out_of_decision), the problem is restricted first
+    (restrict) and their biases stay at 0."""
+    problem = restrict(problem, spec.out_of_decision)
+    spec = _without_out_classes(spec, problem.out_of_decision)
     weights = _weights(problem, spec)
     k = len(problem.labels)
     names = [str(l) for l in problem.labels]
     unknown = sorted(set(map(str, spec.locked)) - set(names))
     if unknown:
         raise ValueError(f"no score column for: {', '.join(unknown)}")
+    out = {names.index(l) for l in problem.out_of_decision}
     locked = {names.index(str(l)) for l in spec.locked}
     reference = None
     if not locked:
-        ref = int(np.argmax(problem.n_true))
+        inside = np.array([j not in out for j in range(k)])
+        ref = int(np.argmax(np.where(inside, problem.n_true, -1)))
         locked = {ref}
         reference = problem.labels[ref]
+    locked |= out
     free = [j for j in range(k) if j not in locked]
     before = _objective(problem, weights, predict(problem.logs, np.zeros(k)))
 
@@ -884,18 +987,23 @@ def class_sweep(problem: Problem, biases: np.ndarray, label, spec: Optional[Tuni
 # ---- applying to a frame ------------------------------------------------------------
 
 def apply_to_frame(frame: pd.DataFrame, label_col: str, score_cols: list, labels_for_cols: list,
-                   space: str, biases: np.ndarray) -> pd.DataFrame:
+                   space: str, biases: np.ndarray, out_of_decision=()) -> pd.DataFrame:
     """A copy of a merged frame as if the experiment had been trained with
     the biases: biased scores (biased_scores), and the predicted label,
     confidence and correctness derived from them -- what compute_metrics
-    reads, so the metrics after the rule are computed by the same code."""
+    reads, so the metrics after the rule are computed by the same code.
+    With classes out of the decision, their scores become 0 (-inf for
+    logits) and the rows labelled with them are dropped (drop_out_rows)."""
     from lookin.core.data_manager import argmax_ignoring_nan
 
+    labels = list(labels_for_cols[: len(score_cols)])
+    if out_of_decision:
+        biases = effective_biases(labels, biases, out_of_decision)
+        frame = drop_out_rows(frame, label_col, out_of_decision)
     out = frame.copy()
     scores = biased_scores(frame[score_cols].to_numpy(), space, biases)
     out[score_cols] = scores
     idx, value = argmax_ignoring_nan(scores)
-    labels = list(labels_for_cols[: len(score_cols)])
     out["predicted_label"] = [labels[i] if i >= 0 else None for i in idx]
     out["predicted_score"] = value
     out["correct"] = out["predicted_label"] == out[label_col]
@@ -909,14 +1017,17 @@ def apply_to_frame(frame: pd.DataFrame, label_col: str, score_cols: list, labels
 def make_record(score_cols: list, labels_for_cols: list, biases, space: str, tuned_on: str,
                 split_column: str = "", split_value: str = "", n_rows: int = 0, objective: str = "",
                 classes=None, locked=(), max_abs_bias=None, objective_before=None,
-                objective_after=None) -> dict:
+                objective_after=None, out_of_decision=(), support: Optional[dict] = None) -> dict:
     """The record of a rule: the bias of each score column (keyed by the
     column, which a relabel does not change) and how it was obtained --
     what the badge, the workspace and a reader of an export need."""
     from datetime import datetime, timezone
 
-    biases = np.asarray(biases, dtype=np.float64)
     labels = list(labels_for_cols[: len(score_cols)])
+    out = set(check_out_of_decision(labels, out_of_decision))
+    # A class out of the decision is recorded by its score column, with a
+    # bias of 0 that means nothing: check_record applies -inf to it.
+    biases = np.where([str(l) in out for l in labels], 0.0, np.asarray(biases, dtype=np.float64))
 
     def number(value):
         return None if value is None or value != value else float(value)
@@ -936,7 +1047,11 @@ def make_record(score_cols: list, labels_for_cols: list, biases, space: str, tun
         "max_abs_bias": number(max_abs_bias),
         "objective_before": number(objective_before),
         "objective_after": number(objective_after),
+        "out_of_decision": [str(c) for c, l in zip(score_cols, labels) if str(l) in out],
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        # The support-based scores the biases are added to (support_rule.
+        # record_settings), or None for the network's own scores.
+        "support": dict(support) if support else None,
     }
 
 
@@ -962,11 +1077,50 @@ def check_record(rule: dict, score_cols: list, raw_scores: np.ndarray) -> np.nda
         raise ValueError(f"the decision rule holds a bias that is not a number: {ex}") from ex
     if not np.all(np.isfinite(biases)):
         raise ValueError("the decision rule holds a bias that is not finite")
-    return biases
+    out = rule.get("out_of_decision") or []
+    if not isinstance(out, list):
+        raise ValueError("the decision rule's classes out of the decision are not a list")
+    out = set(map(str, out))
+    unknown = sorted(out - set(map(str, score_cols)))
+    if unknown:
+        raise ValueError(f"the decision rule puts out of the decision score columns this experiment does not "
+                         f"have: {', '.join(unknown[:5])}")
+    if out and len(out) >= len(score_cols):
+        raise ValueError("the decision rule puts every class out of the decision")
+    return np.array([-np.inf if str(c) in out else b for c, b in zip(score_cols, biases)])
+
+
+def record_out_labels(rule: Optional[dict]) -> list:
+    """The class labels a rule puts out of the decision ([] for none)."""
+    if not rule:
+        return []
+    labels = rule.get("labels") or {}
+    return [str(labels.get(c, c)) for c in (rule.get("out_of_decision") or [])]
 
 
 def is_tuned_on_evaluation(rule: Optional[dict]) -> bool:
     return bool(rule) and rule.get("tuned_on") == POOL_TEST
+
+
+def rule_support(rule: Optional[dict]) -> Optional[dict]:
+    """The support settings a record scores with, or None for the network's
+    own scores."""
+    from lookin.core import support_rule as sr
+
+    return sr.normalize_settings(rule.get("support")) if isinstance(rule, dict) else None
+
+
+def describe_rule(rule: Optional[dict]) -> str:
+    """What a record does, in a few words: 'per-class biases' or 'k nearest
+    neighbours (...) of the rows where split is train, then per-class
+    biases'."""
+    from lookin.core import support_rule as sr
+
+    support = rule_support(rule)
+    biased = bool(rule) and any(float(b) != 0.0 for b in (rule.get("biases") or {}).values())
+    if support is None:
+        return "per-class biases"
+    return sr.describe(support) + (", then per-class biases" if biased else "")
 
 
 def record_to_text(rule: Optional[dict]) -> str:
@@ -1026,19 +1180,61 @@ def ovr_curve(frame: pd.DataFrame, label_col: str, score_col: str, label) -> Opt
 @dataclass
 class Setup:
     """The evaluated rows and the tuning rows of one experiment, read and
-    checked: what tune and apply both start from."""
+    checked: what tune and apply both start from. With a support rule, the
+    frames and problems hold its scores, and raw_* the scores as read."""
     eval_frame: pd.DataFrame
     eval_problem: Problem
     pool: TuningPool
     tuning_problem: Problem
     check: PoolCheck
+    support: Optional[dict] = None          # support_rule settings, or None
+    support_set: Optional[object] = None    # support_rule.Support
+    raw_eval_frame: Optional[pd.DataFrame] = None
+    raw_tuning_frame: Optional[pd.DataFrame] = None
 
 
 def setup(state, experiment_name: str, tune_on: str = POOL_VAL, split_column: str = "",
-          split_value: str = DEFAULT_VAL_VALUE) -> Setup:
+          split_value: str = DEFAULT_VAL_VALUE, support: Optional[dict] = None) -> Setup:
     """Read and check everything a tuning needs, from the scores as read
-    (whatever rule is applied). Raises ValueError, in words for the user,
-    when the rows cannot be used -- never falls back to other rows."""
+    (whatever rule is applied) -- or, with `support` (support_rule
+    settings), from the scores that rule gives them. Raises ValueError, in
+    words for the user, when the rows cannot be used -- never falls back to
+    other rows."""
+    su = _setup_raw(state, experiment_name, tune_on, split_column, split_value)
+    return with_support(state, experiment_name, su, support)
+
+
+def with_support(state, experiment_name: str, su: Setup, support: Optional[dict], progress=None) -> Setup:
+    """`su` (read with the scores as read) with its evaluated and tuning
+    rows scored by the support rule `support`; `su` itself without one."""
+    from lookin.core import support_rule as sr
+
+    settings = sr.normalize_settings(support)
+    raw_eval = su.raw_eval_frame if su.raw_eval_frame is not None else su.eval_frame
+    raw_tuning = su.raw_tuning_frame if su.raw_tuning_frame is not None else su.pool.frame
+    if settings is None:
+        return su
+    experiment = state.experiments[experiment_name]
+    cols = state.dataset.columns
+    labels = list(experiment.class_labels[: len(experiment.score_cols)])
+    support_set = sr.build_support(state, experiment_name, settings)
+    sr.check_support(support_set, raw_eval[cols.uuid_col])
+    eval_frame = sr.transform_frame(state, experiment_name, settings, raw_eval, "evaluated rows", support_set, progress)
+    eval_problem = prepare(eval_frame, cols.label_col, experiment.score_cols, labels)
+    if su.pool.key == POOL_TEST:
+        pool, tuning_problem = evaluation_as_tuning_pool(eval_frame), eval_problem
+    else:
+        tuning_frame = sr.transform_frame(state, experiment_name, settings, raw_tuning, "tuning rows", support_set,
+                                          progress)
+        from dataclasses import replace
+        pool = replace(su.pool, frame=tuning_frame)
+        tuning_problem = prepare(tuning_frame, cols.label_col, experiment.score_cols, labels,
+                                 space=eval_problem.space)
+    return Setup(eval_frame, eval_problem, pool, tuning_problem, su.check, settings, support_set, raw_eval,
+                 raw_tuning)
+
+
+def _setup_raw(state, experiment_name: str, tune_on: str, split_column: str, split_value: str) -> Setup:
     if tune_on not in POOL_KEYS:
         raise ValueError(f"tune_on must be one of {', '.join(POOL_KEYS)}; got {tune_on!r}.")
     if state.dataset is None:
@@ -1090,14 +1286,18 @@ def biases_from_labels(labels: list, given: dict) -> tuple:
 # (Mount.decision_method) and in each record; its keys are a format: never
 # renamed.
 
-METHOD_KEYS = ("tune_on", "split_column", "split_value", "objective", "excluded", "locked", "max_abs_bias")
+METHOD_KEYS = ("tune_on", "split_column", "split_value", "objective", "excluded", "locked", "max_abs_bias",
+               "out_of_decision", "support", "fit_biases")
 
 
 def default_method() -> dict:
     """Validation rows of the default split, macro F1, every class counted,
-    no class locked, no bound: what the tab starts from."""
+    no class locked, no bound, the network's own scores, biases fitted:
+    what the tab starts from. "support" holds support_rule settings (plus
+    "tune": whether k, tau, ... are tuned on each experiment's rows)."""
     return {"tune_on": POOL_VAL, "split_column": "", "split_value": DEFAULT_VAL_VALUE,
-            "objective": OBJ_MACRO_F1, "excluded": [], "locked": [], "max_abs_bias": None}
+            "objective": OBJ_MACRO_F1, "excluded": [], "locked": [], "max_abs_bias": None,
+            "out_of_decision": [], "support": None, "fit_biases": True}
 
 
 def normalize_method(raw) -> dict:
@@ -1115,7 +1315,7 @@ def normalize_method(raw) -> dict:
     method["split_value"] = method["split_value"] or DEFAULT_VAL_VALUE
     if raw.get("objective") in dict(OBJECTIVES):
         method["objective"] = raw["objective"]
-    for key in ("excluded", "locked"):
+    for key in ("excluded", "locked", "out_of_decision"):
         if isinstance(raw.get(key), (list, tuple)):
             method[key] = sorted({str(v) for v in raw[key]})
     try:
@@ -1124,6 +1324,18 @@ def normalize_method(raw) -> dict:
         method["max_abs_bias"] = bound if bound and np.isfinite(bound) else None
     except (TypeError, ValueError):
         method["max_abs_bias"] = None
+    from lookin.core import support_rule as sr
+
+    support = sr.normalize_settings(raw.get("support"))
+    if support is not None:
+        support.pop("embeddings_path", None)
+        support.pop("n_support", None)
+        support["tune"] = bool(support.get("tune", False))
+    method["support"] = support
+    if isinstance(raw.get("fit_biases"), (bool, np.bool_)):
+        method["fit_biases"] = bool(raw["fit_biases"])
+    if support is None:
+        method["fit_biases"] = True
     return method
 
 
@@ -1142,6 +1354,18 @@ def describe_method(method: dict) -> str:
         bits.append(f"{len(method['locked'])} class(es) locked at 0")
     if method["max_abs_bias"]:
         bits.append(f"|bias| at most {method['max_abs_bias']:g}")
+    if method["out_of_decision"]:
+        bits.append(f"out of the decision: {', '.join(method['out_of_decision'])}")
+    if method["support"] is not None:
+        from lookin.core import support_rule as sr
+
+        support = method["support"]
+        lead = f"scores from {sr.describe(support)}"
+        if support.get("tune"):
+            lead += ", its parameters tuned on each experiment's rows"
+        if not method["fit_biases"]:
+            return f"{lead}; no bias" + "".join(f"; {b}" for b in bits if b.startswith("out of the decision"))
+        bits.insert(0, lead)
     return "; ".join(bits)
 
 
@@ -1156,8 +1380,9 @@ def spec_for(method: dict, labels: list) -> TuningSpec:
         excluded = set(method["excluded"])
         classes = tuple(l for l in names if l not in excluded)
     locked = tuple(l for l in names if l in set(method["locked"]))
+    out = tuple(l for l in names if l in set(method["out_of_decision"]))
     return TuningSpec(objective=method["objective"], classes=classes, locked=locked,
-                      max_abs_bias=method["max_abs_bias"])
+                      max_abs_bias=method["max_abs_bias"], out_of_decision=out)
 
 
 @dataclass
@@ -1172,19 +1397,44 @@ def fit_method(state, experiment_name: str, method: dict, progress=None) -> Meth
     read, whatever rule is applied) and build the record to apply. Raises
     ValueError, in words for the user, when the rows cannot be used."""
     method = normalize_method(method)
-    su = setup(state, experiment_name, method["tune_on"], method["split_column"], method["split_value"])
+    su = _setup_raw(state, experiment_name, method["tune_on"], method["split_column"], method["split_value"])
     exp = state.experiments[experiment_name]
     spec = spec_for(method, su.tuning_problem.labels)
-    result = fit_biases(su.tuning_problem, spec, progress=progress)
+    support = method["support"]
+    if support is not None:
+        from lookin.core import support_rule as sr
+
+        if support.get("tune"):
+            support = sr.tune(state, experiment_name, support, su.pool.frame, spec).settings
+        su = with_support(state, experiment_name, su, support)
+        support = sr.record_settings(support, su.support_set, exp)
+    if method["fit_biases"]:
+        result = fit_biases(su.tuning_problem, spec, progress=progress)
+    else:
+        result = unbiased_result(su.tuning_problem, spec)
     record = make_record(
         exp.score_cols, su.tuning_problem.labels, result.biases, su.eval_problem.space, method["tune_on"],
         split_column=su.pool.split_column if method["tune_on"] == POOL_VAL else "",
         split_value=su.pool.split_value if method["tune_on"] == POOL_VAL else "",
         n_rows=su.tuning_problem.n_rows, objective=method["objective"], classes=spec.classes,
         locked=spec.locked, max_abs_bias=spec.max_abs_bias,
-        objective_before=result.objective_before, objective_after=result.objective_after)
+        objective_before=result.objective_before, objective_after=result.objective_after,
+        out_of_decision=spec.out_of_decision, support=support)
     record["method"] = method
     return MethodFit(record, result, su)
+
+
+def unbiased_result(problem: Problem, spec: TuningSpec) -> TuningResult:
+    """A TuningResult with every bias at 0: the rule is the scores' plain
+    argmax (a support rule used as it is), restricted to the classes in the
+    decision like fit_biases."""
+    problem = restrict(problem, spec.out_of_decision)
+    spec = _without_out_classes(spec, problem.out_of_decision)
+    weights = _weights(problem, spec)
+    zero = np.zeros(len(problem.labels))
+    value = _objective(problem, weights, predict(problem.logs, zero))
+    return TuningResult(zero, list(problem.labels), None, spec.objective, value, value, weights.counted,
+                        weights.absent, 0, True, problem.n_rows, 0)
 
 
 def apply_method(state, experiment_name: str, method: dict, progress=None) -> dict:

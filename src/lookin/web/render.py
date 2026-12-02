@@ -35,6 +35,7 @@ TABS = (
     ("prototypes", "Prototypes", "Representations"),
     ("cleaning", "Cleaning", "Curate"),
     ("notes", "Notes", "Write"),
+    ("scope", "Export to Scope", "Deliver"),
 )
 TAB_KEYS = [t[0] for t in TABS]
 TAB_TITLES = {t[0]: t[1] for t in TABS}
@@ -428,16 +429,17 @@ def rule_chip(session) -> str:
     """Shown on every tab while a decision rule is applied to an
     experiment: its numbers everywhere are the biased rule's. Red when one
     was tuned on the evaluated rows. Opens the Decision Rule tab."""
-    from lookin.core.decision_rule import is_tuned_on_evaluation
+    from lookin.core.decision_rule import describe_rule, is_tuned_on_evaluation
 
     ruled = [(name, exp.decision_rule) for name, exp in session.state.experiments.items()
              if getattr(exp, "decision_rule", None)]
     if not ruled:
         return ""
     on_eval = [name for name, rule in ruled if is_tuned_on_evaluation(rule)]
-    tip = "A decision rule (per-class biases) is applied to:\n" + "\n".join(
-        f"{name}{' -- tuned on the evaluated rows: its numbers are optimistic' if name in on_eval else ''}"
-        for name, _ in ruled)
+    tip = "A decision rule is applied to:\n" + "\n".join(
+        f"{name}: {describe_rule(rule)}"
+        f"{' -- tuned on the evaluated rows: its numbers are optimistic' if name in on_eval else ''}"
+        for name, rule in ruled)
     label = (f"Biased: {ruled[0][0]}" if len(ruled) == 1 else f"Biased: {len(ruled)} experiments")
     return (f'<button type="button" class="sv rule{" on-eval" if on_eval else ""}"'
             f'{h.act("app", "tab", tab="decision")} title="{h.e(tip)}">{h.icon("warn" if on_eval else "check", 13)}'

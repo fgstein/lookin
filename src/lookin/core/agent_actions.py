@@ -847,29 +847,50 @@ def delete_saved_view(workspace_id: str, view_id: str, confirm: str = "") -> dic
 
 # ---- decision rule (core/decision_rule.py) ------------------------------------
 
-def apply_decision_rule(workspace_id: str, experiment: str, biases: dict, tune_on: str = "val",
+def apply_decision_rule(workspace_id: str, experiment: str, biases: dict | None, tune_on: str = "val",
                         split_column: str = "", split_value: str = "val", objective: str = "macro_f1",
                         classes: list | None = None, locked: list | None = None,
-                        max_abs_bias: float | None = None) -> dict:
+                        max_abs_bias: float | None = None, support: dict | None = None,
+                        out_of_decision: list | None = None) -> dict:
     """The Decision Rule tab's Apply: from now on every tab, report and tool
     reads `experiment` as if its network carried `biases` (class label ->
-    bias on its log-score). The rule is recorded with the rows it was tuned
-    on, which are read again to check them and to score the objective."""
+    bias on its log-score) -- added to the scores of the support rule
+    `support` when one is given (core/support_rule.py). The rule is
+    recorded with the rows it was tuned on, which are read again to check
+    them and to score the objective. `out_of_decision`: background classes
+    never predicted (their bias is -inf; a bias given for one is refused)."""
     import numpy as np
 
     from lookin.core import decision_rule as dr
+    from lookin.core import support_rule as sr
 
-    if not isinstance(biases, dict) or not biases:
+    settings = tools.support_settings(support)
+    if biases is None and settings is not None:
+        biases = {}
+    if not isinstance(biases, dict) or (not biases and settings is None):
         raise ValueError("biases must map class labels to numbers, e.g. the 'biases' tune_decision_rule returns.")
     workspace = find_workspace(workspace_id)
     with tools._lock:
         entry = tools._entry(workspace.id)
         name = tools._experiment_name(entry, experiment)
         state = entry.loaded.state
-        su = dr.setup(state, name, tune_on, split_column, split_value)
-        vector, left_at_zero = dr.biases_from_labels(su.tuning_problem.labels, biases)
+        if settings is not None:
+            tools.ensure_embeddings(entry, name)
+        su = dr.setup(state, name, tune_on, split_column, split_value, support=settings)
+        labels = su.tuning_problem.labels
+        unknown = sorted(set(map(str, out_of_decision or ())) - set(map(str, labels)))
+        if unknown:
+            raise ValueError(f"out_of_decision names class(es) {name!r} does not have: {', '.join(unknown)}.")
+        out_labels = dr.check_out_of_decision(labels, out_of_decision or ())
+        given_out = [l for l in out_labels if l in {str(k) for k in biases} and float(biases[l]) != 0.0]
+        if given_out:
+            raise ValueError(f"{', '.join(given_out)} is out of the decision, so it has no bias: leave it out of "
+                             f"biases.")
+        vector, left_at_zero = dr.biases_from_labels(labels, {k: v for k, v in biases.items()
+                                                              if str(k) not in out_labels})
+        left_at_zero = [l for l in left_at_zero if l not in out_labels]
         spec = dr.TuningSpec(objective=objective, classes=tuple(classes) if classes else None,
-                             locked=tuple(locked or ()), max_abs_bias=max_abs_bias)
+                             locked=tuple(locked or ()), max_abs_bias=max_abs_bias, out_of_decision=out_labels)
         for label in spec.locked:
             if str(label) in {str(k) for k in biases} and float(biases[label]) != 0.0:
                 raise ValueError(f"{label!r} is listed as locked but its bias is not 0.")
@@ -881,7 +902,9 @@ def apply_decision_rule(workspace_id: str, experiment: str, biases: dict, tune_o
             split_column=su.pool.split_column if tune_on == dr.POOL_VAL else "",
             split_value=su.pool.split_value if tune_on == dr.POOL_VAL else "",
             n_rows=su.tuning_problem.n_rows, objective=objective, classes=spec.classes, locked=spec.locked,
-            max_abs_bias=max_abs_bias, objective_before=before, objective_after=after)
+            max_abs_bias=max_abs_bias, objective_before=before, objective_after=after,
+            out_of_decision=out_labels,
+            support=sr.record_settings(settings, su.support_set, exp) if settings is not None else None)
         dr.check_record(record, exp.score_cols, su.eval_frame[exp.score_cols].to_numpy())
         text = dr.record_to_text(record)
 
@@ -895,7 +918,8 @@ def apply_decision_rule(workspace_id: str, experiment: str, biases: dict, tune_o
     fresh = _update(workspace, change)
     out = _workspace_out(fresh, experiment=name, tuned_on=tune_on, tuning_rows=record["n_rows"],
                          objective=objective, objective_on_tuning_rows={"all_biases_zero": before, "applied": after},
-                         classes_left_at_zero=left_at_zero or None)
+                         classes_left_at_zero=left_at_zero or None, out_of_decision=list(out_labels) or None,
+                         rule=dr.describe_rule(record))
     out["open_url"] = links.link(fresh.id, tab="decision")
     if tune_on == dr.POOL_TEST:
         out["warning"] = ("Tuned on the evaluated rows: every number about this experiment is now measured on the rows "
@@ -926,16 +950,21 @@ def revert_decision_rule(workspace_id: str, experiment: str) -> dict:
 def apply_decision_method(workspace_id: str, experiments: list | None = None, objective: str = "macro_f1",
                           excluded: list | None = None, locked: list | None = None,
                           max_abs_bias: float | None = None, tune_on: str = "val", split_column: str = "",
-                          split_value: str = "val", on_load: bool | None = None) -> dict:
+                          split_value: str = "val", on_load: bool | None = None, support: dict | None = None,
+                          tune_support: bool = True, fit_biases: bool = True,
+                          out_of_decision: list | None = None) -> dict:
     """The Decision Rule tab's "Fit and apply" on several experiments: the
     same method fitted on each one's own tuning rows -- biases of each
     one's own -- and applied; the method becomes the workspace's, and
     `on_load` sets the Sources tab's "Decision rule on every experiment"."""
     from lookin.core import decision_rule as dr
 
+    settings = tools.support_settings(support)
     method = dr.normalize_method({"tune_on": tune_on, "split_column": split_column, "split_value": split_value,
                                   "objective": objective, "excluded": excluded or [], "locked": locked or [],
-                                  "max_abs_bias": max_abs_bias})
+                                  "max_abs_bias": max_abs_bias, "out_of_decision": out_of_decision or [],
+                                  "support": dict(settings, tune=bool(tune_support)) if settings else None,
+                                  "fit_biases": bool(fit_biases)})
     if objective != method["objective"] or tune_on != method["tune_on"]:
         raise ValueError(f"objective must be one of {', '.join(dict(dr.OBJECTIVES))} and tune_on one of "
                          f"{', '.join(dr.POOL_KEYS)}.")
@@ -948,6 +977,8 @@ def apply_decision_method(workspace_id: str, experiments: list | None = None, ob
                  else list(state.experiments))
         for name in names:
             try:
+                if settings is not None:
+                    tools.ensure_embeddings(entry, name)
                 fit = dr.fit_method(state, name, method)
                 exp = state.experiments[name]
                 dr.check_record(fit.record, exp.score_cols, fit.setup.eval_frame[exp.score_cols].to_numpy())
@@ -968,7 +999,8 @@ def apply_decision_method(workspace_id: str, experiments: list | None = None, ob
     out = _workspace_out(fresh, method=method, method_described=dr.describe_method(method),
                          applied={n: {"objective_on_tuning_rows": {"all_biases_zero": r["objective_before"],
                                                                    "fitted": r["objective_after"]},
-                                      "tuning_rows": r["n_rows"]} for n, r in applied.items()},
+                                      "tuning_rows": r["n_rows"], "rule": dr.describe_rule(r)}
+                                  for n, r in applied.items()},
                          not_applied=problems or None, on_load=bool(fresh.mount.decision_auto))
     out["open_url"] = links.link(fresh.id, tab="decision")
     if method["tune_on"] == dr.POOL_TEST:

@@ -28,6 +28,7 @@ from lookin.core.manual import (
     pages_cleaning,
     pages_comparison,
     pages_dataset,
+    pages_scope_export,
 )
 
 # Order matters: this is the table of contents, top to bottom. Foundations
@@ -48,6 +49,7 @@ _MODULES = (
     pages_embeddings,
     pages_prototypes,
     pages_cleaning,
+    pages_scope_export,
 )
 
 # The page an (i) button lands on when its own page is missing, and what

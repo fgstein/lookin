@@ -25,6 +25,7 @@ _SPECS = {
     "prototypes": "lookin.web.views.prototypes:PrototypesView",
     "cleaning": "lookin.web.views.cleaning:CleaningView",
     "notes": "lookin.web.views.notes:NotesView",
+    "scope": "lookin.web.views.scope_export:ScopeExportView",
 }
 
 
