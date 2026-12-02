@@ -34,6 +34,14 @@ The tuning pool is the validation split, read from the dataset CSV
 (read_tuning_pool), or the evaluation pool itself when the user chooses so;
 check_pools() refuses a validation pool that shares a uuid with the
 evaluation pool.
+
+The scores the biases are added to are the network's own, or -- when a
+record carries "support" -- scores recomputed from the experiment's
+embeddings and a labelled support set (core/support_rule.py: k nearest
+neighbours, the model mixed with them, nearest class mean or sub-centre).
+Those are probabilities, so the same biases, sweep and fit apply to them
+unchanged; setup(support=...) reads the evaluated and tuning rows through
+them.
 """
 from __future__ import annotations
 
@@ -909,7 +917,7 @@ def apply_to_frame(frame: pd.DataFrame, label_col: str, score_cols: list, labels
 def make_record(score_cols: list, labels_for_cols: list, biases, space: str, tuned_on: str,
                 split_column: str = "", split_value: str = "", n_rows: int = 0, objective: str = "",
                 classes=None, locked=(), max_abs_bias=None, objective_before=None,
-                objective_after=None) -> dict:
+                objective_after=None, support: Optional[dict] = None) -> dict:
     """The record of a rule: the bias of each score column (keyed by the
     column, which a relabel does not change) and how it was obtained --
     what the badge, the workspace and a reader of an export need."""
@@ -937,6 +945,9 @@ def make_record(score_cols: list, labels_for_cols: list, biases, space: str, tun
         "objective_before": number(objective_before),
         "objective_after": number(objective_after),
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        # The support-based scores the biases are added to (support_rule.
+        # record_settings), or None for the network's own scores.
+        "support": dict(support) if support else None,
     }
 
 
@@ -967,6 +978,27 @@ def check_record(rule: dict, score_cols: list, raw_scores: np.ndarray) -> np.nda
 
 def is_tuned_on_evaluation(rule: Optional[dict]) -> bool:
     return bool(rule) and rule.get("tuned_on") == POOL_TEST
+
+
+def rule_support(rule: Optional[dict]) -> Optional[dict]:
+    """The support settings a record scores with, or None for the network's
+    own scores."""
+    from lookin.core import support_rule as sr
+
+    return sr.normalize_settings(rule.get("support")) if isinstance(rule, dict) else None
+
+
+def describe_rule(rule: Optional[dict]) -> str:
+    """What a record does, in a few words: 'per-class biases' or 'k nearest
+    neighbours (...) of the rows where split is train, then per-class
+    biases'."""
+    from lookin.core import support_rule as sr
+
+    support = rule_support(rule)
+    biased = bool(rule) and any(float(b) != 0.0 for b in (rule.get("biases") or {}).values())
+    if support is None:
+        return "per-class biases"
+    return sr.describe(support) + (", then per-class biases" if biased else "")
 
 
 def record_to_text(rule: Optional[dict]) -> str:
@@ -1026,19 +1058,61 @@ def ovr_curve(frame: pd.DataFrame, label_col: str, score_col: str, label) -> Opt
 @dataclass
 class Setup:
     """The evaluated rows and the tuning rows of one experiment, read and
-    checked: what tune and apply both start from."""
+    checked: what tune and apply both start from. With a support rule, the
+    frames and problems hold its scores, and raw_* the scores as read."""
     eval_frame: pd.DataFrame
     eval_problem: Problem
     pool: TuningPool
     tuning_problem: Problem
     check: PoolCheck
+    support: Optional[dict] = None          # support_rule settings, or None
+    support_set: Optional[object] = None    # support_rule.Support
+    raw_eval_frame: Optional[pd.DataFrame] = None
+    raw_tuning_frame: Optional[pd.DataFrame] = None
 
 
 def setup(state, experiment_name: str, tune_on: str = POOL_VAL, split_column: str = "",
-          split_value: str = DEFAULT_VAL_VALUE) -> Setup:
+          split_value: str = DEFAULT_VAL_VALUE, support: Optional[dict] = None) -> Setup:
     """Read and check everything a tuning needs, from the scores as read
-    (whatever rule is applied). Raises ValueError, in words for the user,
-    when the rows cannot be used -- never falls back to other rows."""
+    (whatever rule is applied) -- or, with `support` (support_rule
+    settings), from the scores that rule gives them. Raises ValueError, in
+    words for the user, when the rows cannot be used -- never falls back to
+    other rows."""
+    su = _setup_raw(state, experiment_name, tune_on, split_column, split_value)
+    return with_support(state, experiment_name, su, support)
+
+
+def with_support(state, experiment_name: str, su: Setup, support: Optional[dict], progress=None) -> Setup:
+    """`su` (read with the scores as read) with its evaluated and tuning
+    rows scored by the support rule `support`; `su` itself without one."""
+    from lookin.core import support_rule as sr
+
+    settings = sr.normalize_settings(support)
+    raw_eval = su.raw_eval_frame if su.raw_eval_frame is not None else su.eval_frame
+    raw_tuning = su.raw_tuning_frame if su.raw_tuning_frame is not None else su.pool.frame
+    if settings is None:
+        return su
+    experiment = state.experiments[experiment_name]
+    cols = state.dataset.columns
+    labels = list(experiment.class_labels[: len(experiment.score_cols)])
+    support_set = sr.build_support(state, experiment_name, settings)
+    sr.check_support(support_set, raw_eval[cols.uuid_col])
+    eval_frame = sr.transform_frame(state, experiment_name, settings, raw_eval, "evaluated rows", support_set, progress)
+    eval_problem = prepare(eval_frame, cols.label_col, experiment.score_cols, labels)
+    if su.pool.key == POOL_TEST:
+        pool, tuning_problem = evaluation_as_tuning_pool(eval_frame), eval_problem
+    else:
+        tuning_frame = sr.transform_frame(state, experiment_name, settings, raw_tuning, "tuning rows", support_set,
+                                          progress)
+        from dataclasses import replace
+        pool = replace(su.pool, frame=tuning_frame)
+        tuning_problem = prepare(tuning_frame, cols.label_col, experiment.score_cols, labels,
+                                 space=eval_problem.space)
+    return Setup(eval_frame, eval_problem, pool, tuning_problem, su.check, settings, support_set, raw_eval,
+                 raw_tuning)
+
+
+def _setup_raw(state, experiment_name: str, tune_on: str, split_column: str, split_value: str) -> Setup:
     if tune_on not in POOL_KEYS:
         raise ValueError(f"tune_on must be one of {', '.join(POOL_KEYS)}; got {tune_on!r}.")
     if state.dataset is None:
@@ -1090,14 +1164,18 @@ def biases_from_labels(labels: list, given: dict) -> tuple:
 # (Mount.decision_method) and in each record; its keys are a format: never
 # renamed.
 
-METHOD_KEYS = ("tune_on", "split_column", "split_value", "objective", "excluded", "locked", "max_abs_bias")
+METHOD_KEYS = ("tune_on", "split_column", "split_value", "objective", "excluded", "locked", "max_abs_bias",
+               "support", "fit_biases")
 
 
 def default_method() -> dict:
     """Validation rows of the default split, macro F1, every class counted,
-    no class locked, no bound: what the tab starts from."""
+    no class locked, no bound, the network's own scores, biases fitted:
+    what the tab starts from. "support" holds support_rule settings (plus
+    "tune": whether k, tau, ... are tuned on each experiment's rows)."""
     return {"tune_on": POOL_VAL, "split_column": "", "split_value": DEFAULT_VAL_VALUE,
-            "objective": OBJ_MACRO_F1, "excluded": [], "locked": [], "max_abs_bias": None}
+            "objective": OBJ_MACRO_F1, "excluded": [], "locked": [], "max_abs_bias": None,
+            "support": None, "fit_biases": True}
 
 
 def normalize_method(raw) -> dict:
@@ -1124,6 +1202,18 @@ def normalize_method(raw) -> dict:
         method["max_abs_bias"] = bound if bound and np.isfinite(bound) else None
     except (TypeError, ValueError):
         method["max_abs_bias"] = None
+    from lookin.core import support_rule as sr
+
+    support = sr.normalize_settings(raw.get("support"))
+    if support is not None:
+        support.pop("embeddings_path", None)
+        support.pop("n_support", None)
+        support["tune"] = bool(support.get("tune", False))
+    method["support"] = support
+    if isinstance(raw.get("fit_biases"), (bool, np.bool_)):
+        method["fit_biases"] = bool(raw["fit_biases"])
+    if support is None:
+        method["fit_biases"] = True
     return method
 
 
@@ -1142,6 +1232,16 @@ def describe_method(method: dict) -> str:
         bits.append(f"{len(method['locked'])} class(es) locked at 0")
     if method["max_abs_bias"]:
         bits.append(f"|bias| at most {method['max_abs_bias']:g}")
+    if method["support"] is not None:
+        from lookin.core import support_rule as sr
+
+        support = method["support"]
+        lead = f"scores from {sr.describe(support)}"
+        if support.get("tune"):
+            lead += ", its parameters tuned on each experiment's rows"
+        if not method["fit_biases"]:
+            return f"{lead}; no bias"
+        bits.insert(0, lead)
     return "; ".join(bits)
 
 
@@ -1172,19 +1272,40 @@ def fit_method(state, experiment_name: str, method: dict, progress=None) -> Meth
     read, whatever rule is applied) and build the record to apply. Raises
     ValueError, in words for the user, when the rows cannot be used."""
     method = normalize_method(method)
-    su = setup(state, experiment_name, method["tune_on"], method["split_column"], method["split_value"])
+    su = _setup_raw(state, experiment_name, method["tune_on"], method["split_column"], method["split_value"])
     exp = state.experiments[experiment_name]
     spec = spec_for(method, su.tuning_problem.labels)
-    result = fit_biases(su.tuning_problem, spec, progress=progress)
+    support = method["support"]
+    if support is not None:
+        from lookin.core import support_rule as sr
+
+        if support.get("tune"):
+            support = sr.tune(state, experiment_name, support, su.pool.frame, spec).settings
+        su = with_support(state, experiment_name, su, support)
+        support = sr.record_settings(support, su.support_set, exp)
+    if method["fit_biases"]:
+        result = fit_biases(su.tuning_problem, spec, progress=progress)
+    else:
+        result = unbiased_result(su.tuning_problem, spec)
     record = make_record(
         exp.score_cols, su.tuning_problem.labels, result.biases, su.eval_problem.space, method["tune_on"],
         split_column=su.pool.split_column if method["tune_on"] == POOL_VAL else "",
         split_value=su.pool.split_value if method["tune_on"] == POOL_VAL else "",
         n_rows=su.tuning_problem.n_rows, objective=method["objective"], classes=spec.classes,
         locked=spec.locked, max_abs_bias=spec.max_abs_bias,
-        objective_before=result.objective_before, objective_after=result.objective_after)
+        objective_before=result.objective_before, objective_after=result.objective_after, support=support)
     record["method"] = method
     return MethodFit(record, result, su)
+
+
+def unbiased_result(problem: Problem, spec: TuningSpec) -> TuningResult:
+    """A TuningResult with every bias at 0: the rule is the scores' plain
+    argmax (a support rule used as it is)."""
+    weights = _weights(problem, spec)
+    zero = np.zeros(len(problem.labels))
+    value = _objective(problem, weights, predict(problem.logs, zero))
+    return TuningResult(zero, list(problem.labels), None, spec.objective, value, value, weights.counted,
+                        weights.absent, 0, True, problem.n_rows, 0)
 
 
 def apply_method(state, experiment_name: str, method: dict, progress=None) -> dict:

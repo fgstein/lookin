@@ -43,6 +43,7 @@ from lookin.core import comparison as cmp
 from lookin.core import confidence as conf
 from lookin.core import dataset_filter as dsf
 from lookin.core import decision_rule as dr
+from lookin.core import support_rule as sr
 from lookin.core import experiment_groups
 from lookin.core import library as lib
 from lookin.core import links
@@ -200,13 +201,14 @@ def _rule_warnings(state) -> list:
         rule = getattr(experiment, "decision_rule", None)
         if not rule:
             continue
+        what = dr.describe_rule(rule)
         if dr.is_tuned_on_evaluation(rule):
-            out.append(f"Experiment {name!r} is read with a decision rule (per-class biases) tuned on the evaluated "
-                       f"rows themselves: its numbers are those of the biased rule, and optimistic.")
+            out.append(f"Experiment {name!r} is read with a decision rule ({what}) tuned on the evaluated "
+                       f"rows themselves: its numbers are those of the rule, not the model's argmax, and optimistic.")
         else:
-            out.append(f"Experiment {name!r} is read with a decision rule (per-class biases tuned on "
+            out.append(f"Experiment {name!r} is read with a decision rule ({what}, tuned on "
                        f"{rule.get('n_rows', 0)} rows where {rule.get('split_column')!r} is "
-                       f"{rule.get('split_value')!r}): its numbers are those of the biased rule.")
+                       f"{rule.get('split_value')!r}): its numbers are those of the rule, not the model's argmax.")
     return out
 
 
@@ -691,27 +693,61 @@ DECISION_SUMMARY = ("accuracy", "balanced_accuracy", "macro_f1", "weighted_f1", 
 DECISION_REFERENCE = ("macro_f1_max", "weighted_f1_max", "macro_avg_precision", "weighted_avg_precision")
 
 
+def support_settings(support) -> dict | None:
+    """A tool's `support` argument as support_rule settings; None for none.
+    Refuses a malformed one rather than guessing."""
+    if support in (None, {}, ""):
+        return None
+    settings = sr.normalize_settings(support)
+    if settings is None:
+        raise ValueError(f"support.method must be one of {', '.join(sr.METHOD_KEYS)}; got "
+                         f"{(support or {}).get('method') if isinstance(support, dict) else support!r}.")
+    return settings
+
+
 def tune_decision_rule(workspace_id: str, experiment: str, objective: str = dr.OBJ_MACRO_F1,
                        classes: list | None = None, locked: list | None = None,
                        max_abs_bias: float | None = None, tune_on: str = dr.POOL_VAL,
                        split_column: str = "", split_value: str = dr.DEFAULT_VAL_VALUE,
-                       top: int = DEFAULT_TOP) -> dict:
+                       top: int = DEFAULT_TOP, support: dict | None = None, tune_support: bool = True,
+                       fit_biases: bool = True, compare_support_rules: bool = False,
+                       check_support: bool = False) -> dict:
     """The Decision Rule tab's Compute: the per-class biases maximising
-    `objective` on the tuning rows, and what they do to the evaluated rows.
-    Changes nothing -- apply_decision_rule does."""
+    `objective` on the tuning rows, and what they do to the evaluated rows --
+    on the network's scores, or on the scores of a support rule
+    (core/support_rule.py), whose settings are tuned first when
+    `tune_support`. Changes nothing -- apply_decision_rule does."""
     with _lock:
         entry = _entry(workspace_id)
         name = _experiment_name(entry, experiment)
         state = entry.loaded.state
         cols = state.dataset.columns if state.dataset is not None else None
-        su = dr.setup(state, name, tune_on, split_column, split_value)
+        settings = support_settings(support)
+        su_raw = dr.setup(state, name, tune_on, split_column, split_value)
         spec = dr.TuningSpec(objective=objective, classes=tuple(classes) if classes else None,
                              locked=tuple(locked or ()), max_abs_bias=max_abs_bias)
-        result = dr.fit_biases(su.tuning_problem, spec)
+        tuned = comparison = compact = None
+        su = su_raw
+        if settings is not None:
+            ensure_embeddings(entry, name)
+            if compare_support_rules:
+                comparison = sr.compare_methods(state, name, settings, su_raw.pool.frame, su_raw.eval_frame, spec)
+            if tune_support:
+                tuned = sr.tune(state, name, settings, su_raw.pool.frame, spec)
+                settings = tuned.settings
+            su = dr.with_support(state, name, su_raw, settings)
+            if check_support:
+                pools = ([("Tuning rows", su_raw.pool.frame)] if tune_on == dr.POOL_VAL else []) \
+                    + [("Evaluated rows", su_raw.eval_frame)]
+                compact = sr.compactness(state, name, su.support_set, pools)
+        if fit_biases or settings is None:
+            result = dr.fit_biases(su.tuning_problem, spec)
+        else:
+            result = dr.unbiased_result(su.tuning_problem, spec)
         cross = dr.cross_fit(su.tuning_problem, spec, in_sample=result.objective_after) \
-            if tune_on == dr.POOL_TEST else None
+            if tune_on == dr.POOL_TEST and (fit_biases or settings is None) else None
         exp = state.experiments[name]
-        before = compute_metrics(name, su.eval_frame, cols.label_col, exp.score_cols, exp.class_labels)
+        before = compute_metrics(name, su_raw.eval_frame, cols.label_col, exp.score_cols, exp.class_labels)
         after_frame = dr.apply_to_frame(su.eval_frame, cols.label_col, exp.score_cols, su.eval_problem.labels,
                                         su.eval_problem.space, result.biases)
         after = compute_metrics(name, after_frame, cols.label_col, exp.score_cols, exp.class_labels)
@@ -747,6 +783,29 @@ def tune_decision_rule(workspace_id: str, experiment: str, objective: str = dr.O
             per_class_most_changed=per_class[:_top(top)],
             currently_applied=bool(exp.decision_rule),
         )
+        if settings is not None:
+            support_set = su.support_set
+            out["warnings"] += list(support_set.warnings)
+            out.update(
+                support={k: settings[k] for k in sr.SETTING_KEYS},
+                support_described=sr.describe(settings), support_rows=support_set.n_rows,
+                tuning_rows_also_in_support=len(set(support_set.uuids.tolist())
+                                                & set(su_raw.pool.frame[cols.uuid_col].astype(str)))
+                if tune_on == dr.POOL_VAL else 0)
+            if tuned is not None:
+                out["support_tuning"] = {"objective_on_tuning_rows": tuned.objective, "log_loss": tuned.log_loss,
+                                         "settings_tried": len(tuned.trials)}
+            if comparison is not None:
+                out["support_rules_compared"] = [
+                    {"rule": r["method"], "settings": r["settings"] and {k: r["settings"][k] for k in sr.SETTING_KEYS},
+                     "objective_on_tuning_rows": r["objective_tuning"], "evaluated_plain_argmax": r["evaluated"]}
+                    for r in comparison]
+            if compact is not None:
+                out["support_compactness"] = [{"rows": r.name, "n": r.n_rows, "mean_similarity_to_own_class_mean": r.mean,
+                                               "median": r.median} for r in compact]
+                note = sr.collapse_note(compact)
+                if note:
+                    out["warnings"].append(note)
         if cross is not None:
             out["cross_fit"] = {"in_sample": cross.in_sample, "held_out": cross.held_out,
                                 "all_biases_zero": cross.before}

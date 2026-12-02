@@ -636,6 +636,10 @@ class Experiment:
     # `raw_df` keeps the scores as read from the results CSV.
     decision_rule: Optional[dict] = None
     raw_df: Optional[pd.DataFrame] = field(default=None, repr=False)
+    # What a support-based rule (core/support_rule.py) searched or fitted
+    # in these embeddings -- neighbours, class sums, sub-centres -- so
+    # changing k or tau does not search again. Dropped with the embeddings.
+    support_cache: Optional[dict] = field(default=None, repr=False)
 
     def n_classes(self) -> int:
         return len(self.score_cols)
@@ -1367,7 +1371,9 @@ class AppState:
 
     def apply_decision_rule(self, experiment_name: str, rule: dict) -> None:
         """Make `experiment_name` read as if its network carried the rule's
-        biases (core/decision_rule.biased_scores), in every view. Replaces a
+        biases (core/decision_rule.biased_scores), in every view -- added to
+        the support-based scores of core/support_rule.py when the rule
+        carries "support". Replaces a
         rule already applied -- the biases are always applied to the scores
         as read. Raises ValueError when the rule does not fit the
         experiment (see decision_rule.check_record)."""
@@ -1375,10 +1381,17 @@ class AppState:
 
         experiment = self.experiments[experiment_name]
         raw = experiment.raw_df if experiment.raw_df is not None else experiment.df
-        biases = dr.check_record(rule, experiment.score_cols, raw[experiment.score_cols].to_numpy())
+        base = raw[experiment.score_cols].to_numpy()
+        support = dr.rule_support(rule)
+        if support is not None:
+            # The scores the biases go on are the support rule's
+            # (core/support_rule.py), computed again from the embeddings.
+            from lookin.core import support_rule as sr
+
+            base = sr.scores_for_results(self, experiment_name, support, raw)
+        biases = dr.check_record(rule, experiment.score_cols, base)
         biased = raw.copy()
-        biased[experiment.score_cols] = dr.biased_scores(raw[experiment.score_cols].to_numpy(),
-                                                         rule["space"], biases)
+        biased[experiment.score_cols] = dr.biased_scores(base, rule["space"], biases)
         experiment.raw_df = raw
         experiment.df = biased
         experiment.decision_rule = dict(rule)

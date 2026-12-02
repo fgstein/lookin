@@ -1674,7 +1674,12 @@ class SourcesView(GroupActions, View):
             ):
                 if not path or not Path(path).is_file():
                     continue
-                ok, note = loader(e.name, path)
+                exp = self.state.experiments.get(e.name)
+                if kind == "embeddings" and exp is not None and exp.has_embeddings() and exp.embeddings_path == path:
+                    # Already read by a support-based decision rule above.
+                    ok, note = True, f"{len(exp.embeddings_uuids):,} embeddings"
+                else:
+                    ok, note = loader(e.name, path)
                 row = next((r for r in self.rows if r.loaded_name == e.name), None)
                 if row is not None:
                     if kind == "embeddings":
