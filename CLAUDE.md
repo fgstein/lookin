@@ -28,6 +28,17 @@ The cheapest way to check: run `lookin web` with networking cut off,
 exercise the feature, and confirm in the browser's Network tab that every
 request stays on the Lookin server and nothing renders blank.
 
+## URLs in the page are relative
+
+Lookin may be served under a sub-path by a reverse proxy
+(`http://machine:5909/lookin/` -> `http://127.0.0.1:8560/`), so nothing the
+page asks for starts with `/`: `api/act`, `static/app.css`,
+`chart/{sid}/{key}.png`, `dl/...`, and `./?workspace=...` for a link to the
+page itself. Only the route declarations in `web/server.py` are absolute.
+A link handed to someone outside the page (an MCP `open_url`) is built by
+`core/links.py` from `--public-url`. `tests/test_robust_web.py` fails on an
+absolute URL in a view.
+
 ## Everything is in English — code *and* interface
 
 This project is written entirely in English, and must stay that way.

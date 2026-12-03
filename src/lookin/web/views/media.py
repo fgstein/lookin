@@ -26,7 +26,7 @@ CHART_DPI = INLINE_DPI * 2
 def crop_url(session, path, record=None) -> str:
     lut, turns = crop_display(session, record)
     key = session.image_key(path)
-    return f"/img/{session.sid}/{key}?l={lut}&t={turns}"
+    return f"img/{session.sid}/{key}?l={lut}&t={turns}"
 
 
 def crop_img(session, path, record=None, *, size: int = 96, alt: str = "", cls: str = "",
@@ -65,7 +65,7 @@ def chart_html(session, png: bytes, title: str = "chart", *, max_width: str = "1
     ckey = session.put_chart(png, key or None)
     w, hgt = png_size(png)
     size = f' width="{int(w * scale)}" height="{int(hgt * scale)}"' if w else ""
-    return (f'<img class="chart" src="/chart/{session.sid}/{ckey}.png"{size} alt="{h.e(title)}" '
+    return (f'<img class="chart" src="chart/{session.sid}/{ckey}.png"{size} alt="{h.e(title)}" '
             f'data-zoom data-title="{h.e(title)}" data-export="{h.e(session_stem(session, title))}" '
             f'style="max-width:{max_width}" data-static="{ckey}">')
 

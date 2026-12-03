@@ -309,7 +309,7 @@ class ScopeExportView(RebuildView):
             return
         filename = f"{_safe_name(self.experiment or 'classes')}_class_mapping.csv"
         key = self.s.put_download(de.mapping_csv(mapping, labels).encode("utf-8"), filename, "text/csv")
-        self.s.cmd(download=f"/dl/{self.s.sid}/{key}", filename=filename)
+        self.s.cmd(download=f"dl/{self.s.sid}/{key}", filename=filename)
 
     # ---- rendering ----------------------------------------------------------
 

@@ -1056,7 +1056,7 @@ class DecisionRuleView(RebuildView):
                                "decision_rule", ext="json")
         data = json.dumps(self._record(), indent=2, sort_keys=True).encode("utf-8")
         key = self.s.put_download(data, filename, "application/json")
-        self.s.cmd(download=f"/dl/{self.s.sid}/{key}", filename=filename)
+        self.s.cmd(download=f"dl/{self.s.sid}/{key}", filename=filename)
 
     # ---- rendering -------------------------------------------------------------
 

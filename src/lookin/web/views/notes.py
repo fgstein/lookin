@@ -249,4 +249,4 @@ class NotesView(View):
         from lookin.core.export_names import export_name, workspace_part
         name = export_name(workspace_part(self.s.current_workspace, self.state), "notes", ext="md")
         key = self.s.put_download(self.text.encode("utf-8"), name, "text/markdown; charset=utf-8")
-        self.s.cmd(download=f"/dl/{self.s.sid}/{key}", filename=name)
+        self.s.cmd(download=f"dl/{self.s.sid}/{key}", filename=name)

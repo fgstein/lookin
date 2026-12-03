@@ -280,7 +280,7 @@ class DatasetsView(View):
         used = [w for w in lib.list_workspaces() if w.mount.dataset_path == f.path]
         if used:
             rows.append(("Workspaces", " ".join(
-                f'<a class="chip" href="/?workspace={h.e(w.id)}" target="_blank" rel="noopener" title="Open in a new tab">'
+                f'<a class="chip" href="./?workspace={h.e(w.id)}" target="_blank" rel="noopener" title="Open in a new tab">'
                 f'{h.e(w.label())}</a>' for w in used)))
         others = [(x.path, x.relative()) for x in index.files if x.path != f.path]
         actions = (f'{h.button("New workspace", act_attr=self.a("new_workspace", path=f.path), small=True, icon_name="plus", kind="primary")}'

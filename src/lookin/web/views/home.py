@@ -314,12 +314,12 @@ class HomeView(View):
             if found:
                 ws, snap = found
                 return (f'<div class="lst-foot">{h.icon("bookmark", 13)} Snapshot {h.mono(snap.id)} of {h.e(ws.label())} — '
-                        f'<a href="/?snapshot={h.e(quote(snap.id, safe=""))}" target="_blank" rel="noopener">open it in a new tab</a></div>')
+                        f'<a href="./?snapshot={h.e(quote(snap.id, safe=""))}" target="_blank" rel="noopener">open it in a new tab</a></div>')
             return f'<div class="lst-foot">No snapshot {h.mono(q)} in the library.</div>'
         ws = next((w for w in self.workspaces if w.id == q), None)
         if ws:
             return (f'<div class="lst-foot">Workspace {h.e(ws.label())} — '
-                    f'<a href="/?workspace={h.e(quote(ws.id, safe=""))}" target="_blank" rel="noopener">open it in a new tab</a></div>')
+                    f'<a href="./?workspace={h.e(quote(ws.id, safe=""))}" target="_blank" rel="noopener">open it in a new tab</a></div>')
         return ""
 
     def _group_tbody(self, gid, name, color, items, gtotal, is_column) -> str:
@@ -396,13 +396,13 @@ class HomeView(View):
             name_link = (f'<button type="button" class="ws-name btn-link" style="border:0;background:none;padding:0;font:inherit;font-weight:500;cursor:pointer;color:var(--ink)"'
                          f'{self.a("open_ws", id=w.id)} title="{h.e(w.description or w.label())}">{h.e(w.label())}</button>')
         else:
-            name_link = (f'<a class="ws-name" href="/?workspace={h.e(quote(w.id, safe=""))}" target="_blank" rel="noopener" '
+            name_link = (f'<a class="ws-name" href="./?workspace={h.e(quote(w.id, safe=""))}" target="_blank" rel="noopener" '
                          f'title="{h.e(w.description or "Open in a new tab")}">{h.e(w.label())}</a>')
         if missing:
             open_btn = h.button(icon_name="external", act_attr=self.a("open_ws", id=w.id), small=True, kind="ghost",
                                 title="Open in a new tab")
         else:
-            open_btn = h.link_button("", f"/?workspace={quote(w.id, safe='')}", icon_name="external", small=True,
+            open_btn = h.link_button("", f"./?workspace={quote(w.id, safe='')}", icon_name="external", small=True,
                                      kind="ghost", title="Open in a new tab")
         is_open = current is not None and current.id == w.id
         star = h.icon("star", 12, "c-warn") if self.index.is_favorite(w.id) else ""
@@ -467,7 +467,7 @@ class HomeView(View):
             items = "".join(
                 f'<div class="row-nw" style="min-height:22px">{h.icon("bookmark", 13)}'
                 f'<span class="small ell grow" title="{h.e(s.id)}">{h.e(s.label())}</span>'
-                f'<a class="btn btn-sm btn-ghost btn-icon" href="/?snapshot={h.e(quote(s.id, safe=""))}" target="_blank" rel="noopener" title="Open this snapshot in a new tab">{h.icon("external", 13)}</a></div>'
+                f'<a class="btn btn-sm btn-ghost btn-icon" href="./?snapshot={h.e(quote(s.id, safe=""))}" target="_blank" rel="noopener" title="Open this snapshot in a new tab">{h.icon("external", 13)}</a></div>'
                 for s in snaps[:6])
             more = (f'<div class="small muted" style="font-style:italic">... and {len(snaps) - 6} more '
                     f'{h.button("(Manage)", act_attr=self.a("details", id=w.id), kind="link", small=True)}</div>') if len(snaps) > 6 else ""
@@ -770,7 +770,7 @@ class HomeView(View):
             return
         snap = lib.load_snapshot(ws, snapshot) if snapshot else None
         missing = wss.missing_files(ws)
-        link = f"/?snapshot={quote(snap.id, safe='')}" if snap is not None else f"/?workspace={quote(ws.id, safe='')}"
+        link = f"./?snapshot={quote(snap.id, safe='')}" if snap is not None else f"./?workspace={quote(ws.id, safe='')}"
         if not missing:
             self.s.cmd(open=link)
             return
@@ -1070,7 +1070,7 @@ class NewWorkspaceDialog(Dialog):
         if open_it:
             # Runs added above that finish downloading later reach the open
             # tab on their own (see workspaces.follow_workspace).
-            self.session.cmd(open=f"/?workspace={quote(ws.id, safe='')}")
+            self.session.cmd(open=f"./?workspace={quote(ws.id, safe='')}")
 
 
 class SetDatasetDialog(Dialog):

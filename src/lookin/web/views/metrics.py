@@ -882,7 +882,7 @@ class MetricsView(GroupActions, RebuildView):
             if self.report_target == REPORT_TO_BROWSER:
                 data = report.to_bytes()
                 key = self.s.put_download(data, name, report.mime)
-                self.report_link = f"/dl/{self.s.sid}/{key}"
+                self.report_link = f"dl/{self.s.sid}/{key}"
                 self.s.cmd(download=self.report_link, filename=name)
                 _log(f"report: {name} sent to the browser ({len(data) / 1024:,.0f} KB)")
                 self.report_status = (f"Downloaded {name} ({len(data) / 1024:,.0f} KB) -- self-contained, "
