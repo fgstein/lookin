@@ -784,7 +784,7 @@ class ConfidenceView(RebuildView):
                                "ranked" + ("_" + "_".join(parts) if parts else ""), ext="csv")
         data = cr.export_frame(self.state, self.experiment, rows, with_scores=True).to_csv(index=False).encode("utf-8")
         key = self.s.put_download(data, filename, "text/csv")
-        self.s.cmd(download=f"/dl/{self.s.sid}/{key}", filename=filename)
+        self.s.cmd(download=f"dl/{self.s.sid}/{key}", filename=filename)
 
     def on_open_gallery(self, t: str = "", p: str = "", **_):
         if self.state.dataset is None or self.experiment not in self.state.experiments:

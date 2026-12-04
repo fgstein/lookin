@@ -103,7 +103,7 @@ class NotesDialog(Dialog):
                              act_for=lambda k: self.a("mode", value=k))
         actions = [toggle]
         if note.kind == wiki.KIND_WORKSPACE:
-            actions.append(h.link_button("Open the workspace", f"/?workspace={quote(note.id, safe='')}",
+            actions.append(h.link_button("Open the workspace", f"./?workspace={quote(note.id, safe='')}",
                                          icon_name="external", small=True, kind="ghost"))
         else:
             actions.append(h.button("Rename…", act_attr=self.a("rename_page"), small=True, icon_name="edit",
@@ -197,7 +197,7 @@ class NotesDialog(Dialog):
         text = wiki.expanded_markdown(note.text or "", workspaces, _seen=(note.key,))
         name = export_name(note.title, "notes", ext="md")
         key = self.s.put_download(text.encode("utf-8"), name, "text/markdown; charset=utf-8")
-        self.s.cmd(download=f"/dl/{self.s.sid}/{key}", filename=name)
+        self.s.cmd(download=f"dl/{self.s.sid}/{key}", filename=name)
 
     def on_new_page(self, **_):
         def create(values):

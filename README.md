@@ -48,6 +48,37 @@ switches between them, and this browser remembers the choice (until then it
 follows the system's setting). Charts and the Embeddings map stay on white
 in both, like the PNGs they are exported as.
 
+### Behind a reverse proxy
+
+Lookin can be served under a sub-path of another server, for example at
+`http://machine:5909/lookin/` by nginx: the page only uses relative URLs, so
+it works at any path without being told which. Give it its public address,
+so that the links handed out by the MCP endpoint point there:
+
+```bash
+lookin web --public-url http://machine:5909/lookin
+```
+
+The proxy strips the prefix (the trailing `/` of `proxy_pass` does it), keeps
+the `Host` header and does not buffer the live updates (server-sent events):
+
+```nginx
+server {
+    listen 5909;
+    proxy_http_version 1.1;
+    proxy_set_header Host              $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering    off;      # live updates and the MCP endpoint
+    proxy_read_timeout 1h;       # an event stream stays open
+    absolute_redirect  off;      # /lookin -> /lookin/ keeps the port
+
+    location = /lookin { return 301 /lookin/; }
+    location /lookin/  { proxy_pass http://127.0.0.1:8560/; }
+}
+```
+
+The MCP endpoint is then `http://machine:5909/lookin/mcp`.
+
 ## What it does
 
 1. **Sources tab** -- load a dataset CSV (one row per cropped image: an id,

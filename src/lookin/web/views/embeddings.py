@@ -2094,9 +2094,9 @@ def map_widget(session, target: str, data: dict, resolve, describe, static_html:
     if not dkey:
         dkey = session.put_download(json.dumps(data).encode("utf-8"), "map.json", "application/json")
     mkey = session.put_point_map(resolve, describe)
-    src = f"/dl/{session.sid}/{dkey}?inline=1"
-    pimg = f"/pimg/{session.sid}/{mkey}/"
-    pinfo = f"/pinfo/{session.sid}/{mkey}/" if describe is not None else ""
+    src = f"dl/{session.sid}/{dkey}?inline=1"
+    pimg = f"pimg/{session.sid}/{mkey}/"
+    pinfo = f"pinfo/{session.sid}/{mkey}/" if describe is not None else ""
     # One row that never wraps (a button appearing never pushes the map
     # down), in groups that say what they act on: the view (how the map
     # is drawn and moved), the lasso selection, the gallery, the export.

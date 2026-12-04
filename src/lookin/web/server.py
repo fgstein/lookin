@@ -74,9 +74,9 @@ def _extra_assets() -> str:
     under static/js/ (the canvas of the Embeddings map), all local."""
     out = []
     for path in sorted((STATIC_DIR / "css").glob("*.css")):
-        out.append(f'<link rel="stylesheet" href="/static/css/{path.name}?v={__version__}">')
+        out.append(f'<link rel="stylesheet" href="static/css/{path.name}?v={__version__}">')
     for path in sorted((STATIC_DIR / "js").glob("*.js")):
-        out.append(f'<script src="/static/js/{path.name}?v={__version__}" defer></script>')
+        out.append(f'<script src="static/js/{path.name}?v={__version__}" defer></script>')
     return "\n".join(out)
 
 
@@ -97,10 +97,10 @@ def page_html() -> str:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Lookin</title>
-<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="static/favicon.svg" type="image/svg+xml">
 <script>{THEME_SCRIPT}</script>
-<link rel="stylesheet" href="/static/app.css?v={__version__}">
-<script src="/static/app.js?v={__version__}" defer></script>
+<link rel="stylesheet" href="static/app.css?v={__version__}">
+<script src="static/app.js?v={__version__}" defer></script>
 {_extra_assets()}
 </head>
 <body>
@@ -425,8 +425,10 @@ def run_web(host: str = "127.0.0.1", port: int = 8560, dataset: Optional[str] = 
     from lookin.web.render import warm_up
     warm_up()
     print(f"[lookin] web interface on {url}", flush=True)
+    if public_url:
+        print(f"[lookin] public address: {links.base_url()}/", flush=True)
     if enable_mcp:
         from lookin.mcp_server import MCP_PATH
         mode = " (read-only)" if mcp_read_only else ""
-        print(f"[lookin] MCP endpoint for AI agents{mode}: {url}{MCP_PATH}", flush=True)
+        print(f"[lookin] MCP endpoint for AI agents{mode}: {links.base_url()}{MCP_PATH}", flush=True)
     uvicorn.run(app, host=host, port=port, log_level="warning", ws="none")

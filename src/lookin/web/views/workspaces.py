@@ -44,7 +44,7 @@ def _matches(query: str, *fields) -> bool:
 
 def workspace_link(workspace, snapshot=None) -> str:
     """Relative, for this page's own address bar (see core/links.py)."""
-    return f"/?snapshot={quote(snapshot.id, safe='')}" if snapshot is not None else f"/?workspace={quote(workspace.id, safe='')}"
+    return f"./?snapshot={quote(snapshot.id, safe='')}" if snapshot is not None else f"./?workspace={quote(workspace.id, safe='')}"
 
 
 def provenance() -> dict:

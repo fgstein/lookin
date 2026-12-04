@@ -364,7 +364,7 @@ def render_nav(session) -> str:
             f'<button type="button" class="nav-a"{h.act("app", "display")}>Display<span class="nav-v">{h.e(display_label(session))}</span></button>'
             f'<button type="button" class="nav-a"{h.act("app", "manual", page="")}>Reference manual</button>'
             f'<span class="nav-ver mono">v{h.e(__version__)}</span></div>')
-    return (f'<a href="/" class="nav-brand" data-home="1">{_brand()}<span class="nav-home">← Home</span></a>'
+    return (f'<a href="./" class="nav-brand" data-home="1">{_brand()}<span class="nav-home">← Home</span></a>'
             f'{ws_block}{"".join(items)}{foot}')
 
 
@@ -402,7 +402,7 @@ def _render_top(session) -> str:
                 f'{h.button("Manual", act_attr=h.act("app", "manual", page=""), icon_name="book", small=True)}'
                 f'{h.button("New workspace", act_attr=h.act("home", "new_workspace"), kind="primary", small=True)}</div>')
     if session.mode == "datasets":
-        return (f'<a href="/" class="top-home" data-home="1">{_brand()}<span class="nav-home">← Home</span></a>'
+        return (f'<a href="./" class="top-home" data-home="1">{_brand()}<span class="nav-home">← Home</span></a>'
                 f'<h1>Datasets</h1><div class="top-r">{busy_html}{theme_button()}'
                 f'{h.button("Manual", act_attr=h.act("app", "manual", page="dataset-class-balance"), icon_name="book", small=True)}</div>')
     title = TAB_TITLES.get(session.tab, "")
@@ -530,7 +530,7 @@ class AppActions(Handler):
 
     def on_home(self, **_):
         if self.s.mode == "datasets":
-            self.s.cmd(replace_url="/")
+            self.s.cmd(replace_url="./")
         self.s.mode = "home"
         home = self.s.view("home")
         home.on_shown()
@@ -539,7 +539,7 @@ class AppActions(Handler):
     def on_datasets(self, **_):
         self.s.mode = "datasets"
         self.s.view("datasets").on_shown()
-        self.s.cmd(replace_url="/?view=datasets")
+        self.s.cmd(replace_url="./?view=datasets")
         self.s.mark("page")
 
     def on_analysis(self, **_):

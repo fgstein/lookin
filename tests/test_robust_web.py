@@ -117,9 +117,31 @@ def test_links_never_run_script():
         assert h.safe_href(bad) == "", bad
         assert h.link_button("", bad, icon_name="external") == ""
         assert "href" not in _mlflow_link(bad)
-    for good in ("http://mlflow.lab:5000/#/experiments/1", "https://x/y", "/?workspace=lkw-1"):
+    for good in ("http://mlflow.lab:5000/#/experiments/1", "https://x/y", "/?workspace=lkw-1", "./?workspace=lkw-1"):
         assert h.safe_href(good) == good
         assert 'href="' in h.link_button("", good)
+
+
+def test_urls_are_relative_so_a_proxy_can_serve_lookin_under_a_sub_path(client):
+    """Behind a reverse proxy at /lookin/ (-> http://127.0.0.1:8560/), the
+    page's "/api/act" would leave Lookin: the page, its scripts and every URL
+    the views build are relative ("api/act", "chart/...", "./?workspace=")."""
+    import re
+
+    from lookin.web.server import STATIC_DIR
+
+    absolute = re.compile(r"""(?:src|href)=\\?["']/(?!/)|(?:fetch|EventSource|post)\(\s*["'`]/(?!/)"""
+                          r"""|\b(?:download|zoom|open|navigate|replace_url)=f?["']/""")
+    route = re.compile(r"""f?["']/(?:\?|api/|static/|chart/|dl/|pimg/|pinfo/|img/|info/)""")
+    assert not absolute.search(client.get("/").text)
+    for js in STATIC_DIR.rglob("*.js"):
+        assert not absolute.search(js.read_text(encoding="utf-8")), js.name
+    web = Path(render.__file__).parent
+    for src in web.rglob("*.py"):
+        for n, line in enumerate(src.read_text(encoding="utf-8").splitlines(), 1):
+            if "@app." in line or "app.mount" in line or "startswith(" in line or line.lstrip().startswith("#"):
+                continue
+            assert not (absolute.search(line) or route.search(line)), f"{src.name}:{n}: {line.strip()}"
 
 
 def test_drop_arguments_survive_quotes():

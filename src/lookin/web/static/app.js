@@ -97,7 +97,7 @@
   let chain = Promise.resolve();
   function act(target, action, args) {
     chain = chain.then(async () => {
-      const resp = await post("/api/act", { sid, target, action, args: args || {} });
+      const resp = await post("api/act", { sid, target, action, args: args || {} });
       if (resp) apply(resp);
     }).catch((e) => {
       // One failed apply must not stall every later action behind it.
@@ -116,7 +116,7 @@
   let booted = false;
   async function boot() {
     if (!document.hidden) connectEvents();
-    const resp = await post("/api/boot", { sid, search: location.search });
+    const resp = await post("api/boot", { sid, search: location.search });
     if (resp) apply(resp);
     booted = true;
   }
@@ -323,7 +323,7 @@
 
   function connectEvents() {
     if (es) es.close();
-    es = new EventSource("/api/events?sid=" + encodeURIComponent(sid));
+    es = new EventSource("api/events?sid=" + encodeURIComponent(sid));
     es.onmessage = (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
@@ -352,7 +352,7 @@
   const PING_MS = 10 * 60 * 1000;
   setInterval(() => {
     if (!document.hidden || !sid || !booted) return;
-    fetch("/api/ping", { method: "POST", headers: { "Content-Type": "application/json" },
+    fetch("api/ping", { method: "POST", headers: { "Content-Type": "application/json" },
                          body: JSON.stringify({ sid }) }).catch(() => { /* the next one will do */ });
   }, PING_MS);
   document.addEventListener("visibilitychange", () => {
@@ -370,7 +370,7 @@
     const relevant = names.filter((n) => n === "*" || n === "page" || n === "chrome" || n === "dialogs" || n === currentView);
     if (!relevant.length) return;
     try {
-      const r = await fetch("/api/render?sid=" + encodeURIComponent(sid) + "&names=" + encodeURIComponent(relevant.join(",")));
+      const r = await fetch("api/render?sid=" + encodeURIComponent(sid) + "&names=" + encodeURIComponent(relevant.join(",")));
       if (r.status === 410) { await reboot(); return; }
       if (r.ok) apply(await r.json());
     } catch (e) { /* next push will retry */ }

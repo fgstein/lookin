@@ -171,7 +171,7 @@ def test_mlflow_run_link_puts_the_run_in_a_new_workspace_and_opens_it(monkeypatc
     assert [e.mlflow_run_id for e in created.mount.experiments] == ["r1"]
     assert created.mount.dataset_path == str(tmp_path / "d.csv")
     assert downloaded == ["eval/test_results.csv"]
-    assert {"navigate": f"/?workspace={created.id}"} in cmds
+    assert {"navigate": f"./?workspace={created.id}"} in cmds
     assert TARGET_EXISTING  # the other target is a key, never reworded
 
 

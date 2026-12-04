@@ -308,7 +308,7 @@ def overview_image(session, confusion, title: str, size: int, cache: dict, zoom_
         cache[key] = (confusion, png)
     ckey = session.put_chart(png)
     return (f'<button type="button" class="ov-btn" title="{h.e(title)} -- click to enlarge (takes a few seconds for many classes)"{zoom_act}>'
-            f'<img src="/chart/{session.sid}/{ckey}.png" width="{size}" height="{size}" alt="{h.e(title)}" '
+            f'<img src="chart/{session.sid}/{ckey}.png" width="{size}" height="{size}" alt="{h.e(title)}" '
             f'data-static="{ckey}" style="object-fit:contain"></button>')
 
 
@@ -318,7 +318,7 @@ def overview_zoom(session, confusion, focus: list, title: str) -> None:
     fine_block = max(1, -(-len(confusion) // ZOOM_BLOCKS))
     png = fig_png(overview_figure(confusion, focus, title, block=fine_block), dpi=CHART_DPI)
     ckey = session.put_chart(png)
-    session.cmd(zoom=f"/chart/{session.sid}/{ckey}.png", title=title, pixelated=True)
+    session.cmd(zoom=f"chart/{session.sid}/{ckey}.png", title=title, pixelated=True)
 
 
 def card(title: str, body: str, *, right: str = "", key: str = "", cls: str = "", manual=None,

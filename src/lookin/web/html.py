@@ -60,13 +60,15 @@ def data_args(**args) -> str:
 
 
 def safe_href(url) -> str:
-    """`url` if a link may point there: http(s), or a path on this server.
+    """`url` if a link may point there: http(s), or a path on this server
+    ("/..." or, relative to the page, "./...").
     A URL read from a file (an MLflow server in a workspace someone shared,
     the Home settings) could otherwise be `javascript:...`, which a click
     runs inside Lookin's page."""
     text = str(url or "").strip()
     scheme = text.split(":", 1)[0].lower() if ":" in text.split("/", 1)[0] else ""
-    if scheme in ("http", "https") or (not scheme and text.startswith("/") and not text.startswith("//")):
+    # "./?workspace=..." is this server's page wherever a proxy mounts it
+    if scheme in ("http", "https") or (not scheme and text.startswith(("/", "./")) and not text.startswith("//")):
         return text
     return ""
 

@@ -121,7 +121,7 @@ class RunLinkDialog(Dialog):
         used = ""
         if self.used_by:
             chips = "".join(
-                f'<a class="chip" href="/?workspace={h.e(quote(w.id, safe=""))}" title="Open {h.e(w.label())} in this tab">'
+                f'<a class="chip" href="./?workspace={h.e(quote(w.id, safe=""))}" title="Open {h.e(w.label())} in this tab">'
                 f'{h.e(w.label())}</a>' for w in self.used_by)
             used = (f'<div class="subhead">Already in</div><div class="row-wrap" style="gap:4px">{chips}</div>')
         if not self.candidates:
@@ -243,4 +243,4 @@ class RunLinkDialog(Dialog):
         self.session.toast(f"{fresh.label()}: {result.message()}", "ok")
         self.close()
         session = self.session
-        home.download(fresh, then=lambda: session.cmd(navigate=f"/?workspace={quote(fresh.id, safe='')}"))
+        home.download(fresh, then=lambda: session.cmd(navigate=f"./?workspace={quote(fresh.id, safe='')}"))

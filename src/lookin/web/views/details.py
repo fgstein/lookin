@@ -19,9 +19,9 @@ def details_url(session, uid=None, crop=None) -> str:
     """The URL of a crop's details, by uuid when it has one, else by the
     value of its crop column. Empty when there is neither."""
     if uid is not None and str(uid) != "":
-        return f"/info/{session.sid}?{urlencode({'u': str(uid)})}"
+        return f"info/{session.sid}?{urlencode({'u': str(uid)})}"
     if crop is not None and str(crop) != "":
-        return f"/info/{session.sid}?{urlencode({'c': str(crop)})}"
+        return f"info/{session.sid}?{urlencode({'c': str(crop)})}"
     return ""
 
 
