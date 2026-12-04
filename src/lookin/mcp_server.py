@@ -128,7 +128,7 @@ DecisionRules = Annotated[str, Field(description=(
 _read_only = False
 
 
-def _call(tool, *args):
+def _call(tool, *args, **kwargs):
     """Call a tool function; its failures become a message the model reads.
 
     The tool functions raise ValueError (and MlflowError) for every failure
@@ -143,7 +143,7 @@ def _call(tool, *args):
     from lookin.core.mlflow_client import MlflowError
 
     try:
-        return tool(*args)
+        return tool(*args, **kwargs)
     except (ValueError, KeyError, MlflowError, OSError) as ex:
         raise ToolError(str(ex)) from ex
 
@@ -154,14 +154,14 @@ def _json(result) -> str:
     return json.dumps(result, separators=(",", ":"), ensure_ascii=False)
 
 
-def _run(tool, *args) -> str:
-    return _json(_call(tool, *args))
+def _run(tool, *args, **kwargs) -> str:
+    return _json(_call(tool, *args, **kwargs))
 
 
-def _run_picture(tool, *args) -> list:
+def _run_picture(tool, *args, **kwargs) -> list:
     from mcp.server.mcpserver import Image
 
-    answer, png = _call(tool, *args)
+    answer, png = _call(tool, *args, **kwargs)
     return [_json(answer), Image(data=png, format="png")]
 
 

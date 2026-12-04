@@ -465,7 +465,8 @@ def replicate_spread(values_by_name: dict, groups) -> list:
     spread of each metric across its members -- read as replicates (seeds
     of one recipe): [{group, members, metric -> {mean, sd, min, max}}]."""
     out = []
-    for group in getattr(groups, "groups", []) or []:
+    # .groups is a dict keyed by id: walk its values, its keys are only ids.
+    for group in (getattr(groups, "groups", {}) or {}).values():
         members = [n for n in values_by_name if getattr(groups.group_of(n), "id", None) == group.id]
         if len(members) < 2:
             continue
