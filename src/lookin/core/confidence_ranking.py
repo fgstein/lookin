@@ -6,6 +6,8 @@ One function, rank_rows, behind the Confidence tab's "Ranked by score"
 section, the confusion-matrix carousels (which open most confident first)
 and the agent's get_examples / export_predictions -- so a ranking read in a
 table, browsed in the carousel and exported to a CSV is the same ranking.
+order_rows, beside it, is the Gallery's "Order" and the `sort` of the
+agent's get_examples / make_mosaic.
 
 What is ranked is either the confidence of the prediction (the predicted
 class's score, `predicted_score` in AppState.merged) or one named class's own
@@ -28,6 +30,33 @@ OUTCOMES = (OUTCOME_ALL, OUTCOME_CORRECT, OUTCOME_WRONG)
 # The column holding the value ranked on, added to the frame rank_rows returns.
 RANK_COL = "rank_score"
 RANK_POSITION_COL = "rank"
+
+
+# Orders the Gallery, get_examples and make_mosaic put crops in. Keys,
+# compared in code, taken by the MCP tools and stored in snapshots.
+ORDER_DATASET = "dataset_order"
+ORDER_MOST_CONFIDENT = "most_confident"
+ORDER_LEAST_CONFIDENT = "least_confident"
+ORDER_ERRORS_FIRST = "errors_first"
+ORDERS = (ORDER_MOST_CONFIDENT, ORDER_LEAST_CONFIDENT, ORDER_ERRORS_FIRST, ORDER_DATASET)
+
+
+def order_rows(rows: pd.DataFrame, order: str, score_col: str = "predicted_score") -> pd.DataFrame:
+    """`rows` of an experiment's merged frame in `order`: the dataset's own
+    order, highest `score_col` first, lowest first, or the errors first --
+    most confident first -- then the right ones, most confident first too.
+    The surest errors lead because they are the ones worth a look (a
+    mislabel, or a real blind spot); a hesitant error is just hard. Rows
+    without a score go last. Raises ValueError on an unknown order."""
+    if order not in ORDERS:
+        raise ValueError(f"sort must be one of {', '.join(ORDERS)}; got {order!r}.")
+    if order == ORDER_DATASET or rows.empty:
+        return rows
+    if order == ORDER_ERRORS_FIRST:
+        return rows.sort_values(["correct", score_col], ascending=[True, False], kind="stable",
+                                na_position="last")
+    return rows.sort_values(score_col, ascending=order == ORDER_LEAST_CONFIDENT, kind="stable",
+                            na_position="last")
 
 
 def predictable_labels(experiment) -> list:

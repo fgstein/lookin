@@ -4,8 +4,11 @@ Nothing is filtered until the
 user adds a filter for a column (checkboxes for label / categorical /
 binary columns, a class search past FOCUS_MAX values, a range for numeric
 ones); optionally colour each thumbnail by whether an experiment's
-prediction was right and filter on the predicted label; shuffle with a
-seed (0 = the dataset's order).
+prediction was right, filter on the predicted label and order the crops
+by that experiment's confidence (core/confidence_ranking.order_rows --
+the errors first, most confident first, is "the surest mistakes");
+shuffle with a seed (0 = the dataset's order). A score order and the
+shuffle exclude each other: choosing one turns the other off.
 
 The mosaic is the shared carousel (views/carousel.py), drawn in the tab
 itself: zoom steps, class badges, the metadata and review controls on every
@@ -25,6 +28,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from lookin.core import confidence_ranking as cr
 from lookin.core.class_focus import FOCUS_MAX
 from lookin.web import html as h
 from lookin.web.views.base import NO_RENDER, RebuildView
@@ -41,6 +45,13 @@ GRID_ID = "gal-grid"
 GALLERY_CHROME = (214 + 20 + 300 + 10 + 18, 44 + 20 + 34 + 4 + 18)
 NONE_EXPERIMENT = "__none__"
 SLIDER_DIVISIONS = 100
+# The "Order" dropdown: (key, label), keys from core/confidence_ranking.py.
+ORDER_OPTIONS = (
+    (cr.ORDER_DATASET, "Dataset order"),
+    (cr.ORDER_ERRORS_FIRST, "Errors first, most confident first"),
+    (cr.ORDER_MOST_CONFIDENT, "Most confident first"),
+    (cr.ORDER_LEAST_CONFIDENT, "Least confident first"),
+)
 
 
 class GalleryView(RebuildView):
@@ -59,6 +70,8 @@ class GalleryView(RebuildView):
         self.experiment = NONE_EXPERIMENT
         self.cols_value = str(DEFAULT_COLS)
         self.shuffle_seed = 0
+        # By the experiment's confidence; applies only while one is chosen.
+        self.order = cr.ORDER_DATASET
         self.add_choice = ""
         # The filtered (and possibly shuffled) frame the mosaic draws from,
         # and the carousel showing it -- a new one whenever the set changes.
@@ -135,8 +148,9 @@ class GalleryView(RebuildView):
         if self.experiment == NONE_EXPERIMENT or state.dataset is None:
             return
         experiment = state.experiments.get(self.experiment)
-        predictable = experiment.class_labels if experiment is not None else []
-        labels = sorted(set(state.dataset.labels()) | {str(l) for l in predictable}, key=str)
+        # What the experiment can predict, not the dataset's labels: a
+        # true class the model lacks is never a predicted label.
+        labels = cr.predictable_labels(experiment) if experiment is not None else []
         self.predicted_values = labels
         if len(labels) > FOCUS_MAX:
             self.predicted_picker = ClassPicker(self.name, "ppick", self._predicted_picked, limit=None,
@@ -179,7 +193,7 @@ class GalleryView(RebuildView):
             merged = merged[merged[cols.uuid_col].isin(filtered[cols.uuid_col])]
             selected_pred = [v for v in self.predicted_values if str(v) in self.predicted_selected]
             if selected_pred:
-                merged = merged[merged["predicted_label"].isin(selected_pred)]
+                merged = merged[merged["predicted_label"].astype(str).isin([str(v) for v in selected_pred])]
             return merged
         return filtered
 
@@ -198,7 +212,9 @@ class GalleryView(RebuildView):
             return
         try:
             filtered = self._filtered_df()
-            if self.shuffle_seed:
+            if self._ordered():
+                filtered = cr.order_rows(filtered, self.order)
+            elif self.shuffle_seed:
                 order = np.random.default_rng(self.shuffle_seed).permutation(len(filtered))
                 filtered = filtered.iloc[order]
             self._filtered = filtered
@@ -206,6 +222,12 @@ class GalleryView(RebuildView):
         except Exception as ex:  # noqa: BLE001
             self.carousel = None
             self.grid_error = f"Error rebuilding the gallery: {ex}"
+
+    def _ordered(self) -> bool:
+        """Whether the crops are in a score order: one is chosen and an
+        experiment gives the scores."""
+        return (self.order != cr.ORDER_DATASET and self.experiment != NONE_EXPERIMENT
+                and self.experiment in self.state.experiments)
 
     def _new_carousel(self, filtered, previous) -> Carousel:
         cols = self.state.dataset.columns
@@ -306,8 +328,12 @@ class GalleryView(RebuildView):
         shuffle = h.checkbox("Shuffle", bool(self.shuffle_seed), change=self.c("shuffle"), cls="sw")
         reshuffle = (h.button(icon_name="shuffle", act_attr=self.a("reshuffle"), small=True, kind="ghost",
                               title="Another random order") if self.shuffle_seed else "")
+        order = ""
+        if self.experiment != NONE_EXPERIMENT:
+            order = h.select(list(ORDER_OPTIONS), self.order, change=self.c("order"), label="Order",
+                             title="Order the crops by this experiment's confidence (the predicted class's score)")
         return (f'{h.select(options, self.experiment, change=self.c("experiment"), label="Color by experiment prediction")}'
-                f'<span class="vsep"></span>{shuffle}{reshuffle}')
+                f'{order}<span class="vsep"></span>{shuffle}{reshuffle}')
 
     def _grid_html(self) -> str:
         if self.grid_error:
@@ -384,7 +410,18 @@ class GalleryView(RebuildView):
         self._render_grid()
         self._to_top()
 
+    def on_order(self, value: str = "", **_):
+        if value not in dict(ORDER_OPTIONS):
+            return
+        self.order = value
+        if self._ordered():
+            self.shuffle_seed = 0
+        self._render_grid()
+        self._to_top()
+
     def on_shuffle(self, value=False, **_):
+        if value:
+            self.order = cr.ORDER_DATASET
         self._set_shuffle(self._next_seed() if value else 0)
 
     def on_reshuffle(self, **_):
@@ -452,6 +489,9 @@ class GalleryView(RebuildView):
         self._rebuild_predicted_filter()
         if str(predicted_label) in {str(v) for v in self.predicted_values}:
             self.predicted_selected = {str(predicted_label)}
+        # As the confusion matrix's carousel opens them: surest first.
+        if self.experiment != NONE_EXPERIMENT:
+            self.order, self.shuffle_seed = cr.ORDER_MOST_CONFIDENT, 0
         self.progress_text = ""
         self._render_grid()
         self.refresh()
@@ -478,6 +518,7 @@ class GalleryView(RebuildView):
             "predicted": [str(v) for v in self.predicted_values if str(v) in self.predicted_selected],
             "cols": str(self.cols_value or ""),
             "shuffle": int(self.shuffle_seed),
+            "order": self.order,
         }
 
     def restore_view_state(self, state: dict) -> list:
@@ -530,6 +571,8 @@ class GalleryView(RebuildView):
             self.shuffle_seed = max(0, int(state.get("shuffle", 0) or 0))
         except (TypeError, ValueError):
             self.shuffle_seed = 0
+        order = state.get("order") or cr.ORDER_DATASET
+        self.order = order if order in dict(ORDER_OPTIONS) else cr.ORDER_DATASET
         self._render_grid()
         self.refresh()
         return warnings

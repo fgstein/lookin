@@ -78,3 +78,20 @@ def test_compare_and_uncertainty_survive_a_group(ws):
     unc = tools.get_metric_uncertainty(ws, resamples=40)
     assert unc["across_runs_of_a_group"][0]["group"] == "both"
 
+
+# ---- the Gallery's order, for the agent -------------------------------------
+
+def test_examples_errors_first_then_the_right_ones(ws):
+    examples, offset = [], 0
+    while offset is not None:
+        out = json.loads(mcp_server.get_examples(ws, "cnn", errors_only=False, sort="errors_first",
+                                                 limit=200, offset=offset))
+        examples += out["examples"]
+        offset = out.get("next_offset")
+    wrong = [e["label"] != e["predicted_label"] for e in examples]
+    n_wrong = sum(wrong)
+    assert 0 < n_wrong < len(examples) and all(wrong[:n_wrong])
+    confidences = [e["confidence"] for e in examples[:n_wrong]]
+    assert confidences == sorted(confidences, reverse=True)
+    with pytest.raises(Exception, match="errors_first needs an experiment"):
+        mcp_server.get_examples(ws, "", errors_only=False, sort="errors_first")
