@@ -30,6 +30,15 @@ RANK_COL = "rank_score"
 RANK_POSITION_COL = "rank"
 
 
+def predictable_labels(experiment) -> list:
+    """The classes `experiment` can predict -- one per score column, in
+    text order, each once. Not the dataset's labels: a model may have
+    classes the dataset never uses, and the dataset classes the model
+    cannot output."""
+    labels = {str(lab) for lab in experiment.class_labels[: len(experiment.score_cols)]}
+    return sorted(labels)
+
+
 def score_column(experiment, label) -> str:
     """The score column of `label` in `experiment` (its first, when a label
     is mapped to two); ValueError when the experiment has none."""

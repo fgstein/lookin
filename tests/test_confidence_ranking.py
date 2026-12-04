@@ -49,3 +49,34 @@ def test_the_confidence_tab_draws_and_exports_the_ranking(tmp_path):
     frame = pd.read_csv(io.BytesIO(downloads[0][0]))
     assert (frame["true_label"] == "class_00").all() and frame["rank"].iloc[0] == 1
     _act(s, lambda: view.on_rk_view(start=1))
+
+
+def test_predicted_as_offers_the_experiment_classes_not_the_dataset_labels(tmp_path):
+    """"Predicted as" and "Rank by" used to list the dataset's true labels:
+    a class only the model has could not be picked, and a class the model
+    never outputs was offered and matched nothing."""
+    _data(tmp_path, 4)
+    dataset = pd.read_csv(tmp_path / "dataset.csv")
+    dataset.loc[dataset.index[::7], "label"] = "unlabelled"      # a true class the model does not have
+    dataset.to_csv(tmp_path / "dataset.csv", index=False)
+    results = pd.read_csv(tmp_path / "res_results.csv")
+    results["class_99"] = 0.0                                     # a class the dataset never uses
+    results.loc[results.index[::5], "class_99"] = 5.0
+    results.to_csv(tmp_path / "res_results.csv", index=False)
+    s = _session(tmp_path)
+    view = s.view("confidence")
+    _act(s, lambda: render.AppActions(s).on_tab(tab="confidence"))
+    assert view._predictable() == ["class_00", "class_01", "class_02", "class_03", "class_99"]
+    _act(s, lambda: view.on_rk(field="pred", value="unlabelled"))
+    assert view.rk_pred == ""
+    _act(s, lambda: view.on_rk(field="pred", value="class_99"))
+    _act(s, lambda: view.on_rk(field="score_of", value="class_99"))
+    _act(s, lambda: view.on_rk(field="true", value="unlabelled"))
+    assert (view.rk_pred, view.rk_score_of, view.rk_true) == ("class_99", "class_99", "unlabelled")
+    rows, error = view._ranked()
+    assert not error and len(rows) and (rows["predicted_label"] == "class_99").all()
+    with RequestScope(s):
+        html = render.render_view(s, "confidence")
+    section = html[html.index("Ranked by score"):]
+    predicted_as = section[section.index("Predicted as"):section.index("</select>", section.index("Predicted as"))]
+    assert "class_99" in predicted_as and "unlabelled" not in predicted_as
