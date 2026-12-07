@@ -733,3 +733,40 @@ def test_removing_a_server_from_all_runs_asks_first(tmp_path, monkeypatch):
     finally:
         hub.config.remove_server(uri)
         hub.sync_servers()
+
+
+def test_gallery_orders_the_crops_by_confidence(example):
+    """The Gallery's Order: the surest errors first, then the right crops;
+    a score order and the shuffle turn each other off; kept in snapshots."""
+    from lookin.core import confidence_ranking as cr
+
+    s = _session(WebApp(), "o" * 24)
+    _load(s, example, [("baseline", str(example / "baseline_cnn_results.csv"))])
+    gallery = s.view("gallery")
+    gallery._refresh_now()
+    gallery.built = True
+    name = "baseline"
+    with RequestScope(s):
+        gallery.on_experiment(value=name)
+        gallery.on_shuffle(value=True)
+        gallery.on_order(value=cr.ORDER_ERRORS_FIRST)
+        html = render.render_view(s, "gallery")
+    assert gallery.shuffle_seed == 0 and "Errors first, most confident first" in html
+    rows = gallery._filtered
+    errors = ~rows["correct"].astype(bool).to_numpy()
+    n_errors = int(errors.sum())
+    assert 0 < n_errors < len(rows) and errors[:n_errors].all()
+    assert rows["predicted_score"].iloc[:n_errors].is_monotonic_decreasing
+    assert rows["predicted_score"].iloc[n_errors:].is_monotonic_decreasing
+    predictable = set(cr.predictable_labels(s.state.experiments[name]))
+    assert set(gallery.predicted_values) == predictable
+    state = gallery.view_state()
+    assert state["order"] == cr.ORDER_ERRORS_FIRST
+    with RequestScope(s):
+        gallery.on_order(value=cr.ORDER_LEAST_CONFIDENT)
+        assert gallery._filtered["predicted_score"].is_monotonic_increasing
+        gallery.on_shuffle(value=True)
+    assert gallery.order == cr.ORDER_DATASET and gallery.shuffle_seed
+    with RequestScope(s):
+        assert gallery.restore_view_state(state) == []
+    assert gallery.order == cr.ORDER_ERRORS_FIRST and not gallery._filtered["correct"].iloc[0]

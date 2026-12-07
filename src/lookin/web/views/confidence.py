@@ -678,6 +678,7 @@ class ConfidenceView(RebuildView):
         filter and one sort of the cached merged frame."""
         if self.state.dataset is None or self.experiment not in self.state.experiments:
             return None, ""
+        self._keep_ranking_choices()
         try:
             return cr.rank_rows(self.state, self.experiment, self.rk_true or None, self.rk_pred or None,
                                 self.rk_outcome, score_of=self.rk_score_of or None,
@@ -685,15 +686,35 @@ class ConfidenceView(RebuildView):
         except ValueError as ex:
             return None, str(ex)
 
+    def _predictable(self) -> list:
+        """The classes the experiment shown can predict -- what "Predicted
+        as" and "Rank by" offer. The true classes are the dataset's
+        (self.class_labels); the two sets differ as soon as the model has a
+        class the dataset never uses, or the other way round."""
+        experiment = self.state.experiments.get(self.experiment) if self.experiment else None
+        return cr.predictable_labels(experiment) if experiment is not None else []
+
+    def _keep_ranking_choices(self) -> None:
+        """Drop a ranking choice the experiment now shown does not have, so
+        the table never filters on a class its dropdown cannot show."""
+        predictable = set(self._predictable())
+        if self.rk_pred not in predictable:
+            self.rk_pred = ANY
+        if self.rk_score_of not in predictable:
+            self.rk_score_of = ANY
+        if self.rk_true not in {str(l) for l in self.class_labels}:
+            self.rk_true = ANY
+
     def _ranking_section(self) -> str:
-        labels = [str(l) for l in self.class_labels]
-        any_class = [(ANY, "Any class")] + [(l, l) for l in labels]
+        self._keep_ranking_choices()
+        true_labels = [str(l) for l in self.class_labels]
+        predictable = self._predictable()
         controls = (
             f'<div class="row-wrap">'
-            f'{h.select(any_class, self.rk_true, change=self.c("rk", field="true"), label="True class")}'
-            f'{h.select(any_class, self.rk_pred, change=self.c("rk", field="pred"), label="Predicted as")}'
+            f'{h.select([(ANY, "Any class")] + [(l, l) for l in true_labels], self.rk_true, change=self.c("rk", field="true"), label="True class")}'
+            f'{h.select([(ANY, "Any class")] + [(l, l) for l in predictable], self.rk_pred, change=self.c("rk", field="pred"), label="Predicted as", title="The classes this experiment can predict")}'
             f'{h.select(list(RANK_OUTCOMES), self.rk_outcome, change=self.c("rk", field="outcome"), label="Rows")}'
-            f'{h.select([(ANY, "Its confidence")] + [(l, f"Score of {l}") for l in labels], self.rk_score_of, change=self.c("rk", field="score_of"), label="Rank by", title="The predicted class score (the confidence), or one class own score whatever the crop was predicted as")}'
+            f'{h.select([(ANY, "Its confidence")] + [(l, f"Score of {l}") for l in predictable], self.rk_score_of, change=self.c("rk", field="score_of"), label="Rank by", title="The predicted class score (the confidence), or one class own score whatever the crop was predicted as")}'
             f'{h.select(list(RANK_ORDERS), self.rk_order, change=self.c("rk", field="order"), label="Order")}'
             f'{h.text_input(self.rk_shown, label="Show", width="64px", change=self.c("rk", field="shown"))}'
             f'</div>')
@@ -739,8 +760,8 @@ class ConfidenceView(RebuildView):
 
     def on_rk(self, field: str = "", value="", **_):
         value = str(value)
-        labels = {str(l) for l in self.class_labels}
-        if field in ("true", "pred", "score_of") and (value == ANY or value in labels):
+        allowed = {str(l) for l in self.class_labels} if field == "true" else set(self._predictable())
+        if field in ("true", "pred", "score_of") and (value == ANY or value in allowed):
             setattr(self, {"true": "rk_true", "pred": "rk_pred", "score_of": "rk_score_of"}[field], value)
         elif field == "outcome" and value in dict(RANK_OUTCOMES):
             self.rk_outcome = value

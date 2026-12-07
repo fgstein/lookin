@@ -103,6 +103,10 @@ Keys that are compared somewhere and must never be reworded:
   written in SOURCE.md; the `out_class` value `background` of a class
   mapping CSV; and the decision rule's `out_of_decision` key (in the rule
   record and the method, both stored in workspaces)
+- crop orders (`core/confidence_ranking.py` `ORDER_*`): `dataset_order`,
+  `most_confident`, `least_confident`, `errors_first` -- the Gallery's
+  "Order" dropdown (stored in snapshots) and the `sort` of the MCP
+  `get_examples` / `make_mosaic`
 - class labels themselves come from the user's CSV: never translate or
   normalize them
 - manual page ids (`core/manual/pages_*.py`, e.g. `f1`, `roc-auc`): every

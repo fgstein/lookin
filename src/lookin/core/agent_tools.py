@@ -41,6 +41,7 @@ from lookin.core import calibration as cal
 from lookin.core import candidates as cand
 from lookin.core import comparison as cmp
 from lookin.core import confidence as conf
+from lookin.core import confidence_ranking as cr_order
 from lookin.core import dataset_filter as dsf
 from lookin.core import decision_rule as dr
 from lookin.core import support_rule as sr
@@ -399,11 +400,13 @@ def compare_experiments(workspace_id: str, baseline: str, candidate: str, top: i
         return _clean(out)
 
 
-# Orders get_examples and a mosaic can put crops in. Keys, compared in code.
-SORT_MOST_CONFIDENT = "most_confident"
-SORT_LEAST_CONFIDENT = "least_confident"
-SORT_DATASET = "dataset_order"
-EXAMPLE_SORTS = (SORT_MOST_CONFIDENT, SORT_LEAST_CONFIDENT, SORT_DATASET)
+# Orders get_examples and a mosaic can put crops in -- the Gallery's
+# (core/confidence_ranking.py). Keys, compared in code.
+SORT_MOST_CONFIDENT = cr_order.ORDER_MOST_CONFIDENT
+SORT_LEAST_CONFIDENT = cr_order.ORDER_LEAST_CONFIDENT
+SORT_ERRORS_FIRST = cr_order.ORDER_ERRORS_FIRST
+SORT_DATASET = cr_order.ORDER_DATASET
+EXAMPLE_SORTS = cr_order.ORDERS
 
 
 def select_rows(state, experiment: str = "", true_label=None, predicted_label=None, errors_only: bool = False,
@@ -420,6 +423,8 @@ def select_rows(state, experiment: str = "", true_label=None, predicted_label=No
         raise ValueError("errors_only and predicted_label need an experiment.")
     if sort not in EXAMPLE_SORTS:
         raise ValueError(f"sort must be one of {', '.join(EXAMPLE_SORTS)}; got {sort!r}.")
+    if sort == SORT_ERRORS_FIRST and not experiment:
+        raise ValueError("sort errors_first needs an experiment.")
     mask = pd.Series(True, index=frame.index)
     if errors_only:
         mask &= ~frame["correct"].astype(bool)
@@ -430,11 +435,8 @@ def select_rows(state, experiment: str = "", true_label=None, predicted_label=No
     if where:
         mask &= dsf.query_mask(frame, where).reindex(frame.index, fill_value=False)
     rows = frame[mask]
-    if experiment and sort != SORT_DATASET:
-        # Most confident first by default: a confident error is the one
-        # worth a look (a mislabel, or a real blind spot), a hesitant one
-        # is just hard.
-        rows = rows.sort_values("predicted_score", ascending=sort == SORT_LEAST_CONFIDENT, kind="stable")
+    if experiment:
+        rows = cr_order.order_rows(rows, sort)
     return rows
 
 
@@ -456,8 +458,7 @@ def get_examples(workspace_id: str, experiment: str = "", true_label: str | None
                 raise ValueError("score_of needs an experiment.")
             from lookin.core.confidence_ranking import score_column
             score_col = score_column(state.experiments[name], score_of)
-            if sort != SORT_DATASET:
-                rows = rows.sort_values(score_col, ascending=sort == SORT_LEAST_CONFIDENT, kind="stable")
+            rows = cr_order.order_rows(rows, sort, score_col)
         metadata = state.dataset.metadata_columns()[:MAX_EXAMPLE_METADATA_COLUMNS]
         workspace_id = entry.loaded.workspace.id
         examples = []

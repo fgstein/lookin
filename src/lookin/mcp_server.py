@@ -128,7 +128,7 @@ DecisionRules = Annotated[str, Field(description=(
 _read_only = False
 
 
-def _call(tool, *args):
+def _call(tool, *args, **kwargs):
     """Call a tool function; its failures become a message the model reads.
 
     The tool functions raise ValueError (and MlflowError) for every failure
@@ -143,7 +143,7 @@ def _call(tool, *args):
     from lookin.core.mlflow_client import MlflowError
 
     try:
-        return tool(*args)
+        return tool(*args, **kwargs)
     except (ValueError, KeyError, MlflowError, OSError) as ex:
         raise ToolError(str(ex)) from ex
 
@@ -154,14 +154,14 @@ def _json(result) -> str:
     return json.dumps(result, separators=(",", ":"), ensure_ascii=False)
 
 
-def _run(tool, *args) -> str:
-    return _json(_call(tool, *args))
+def _run(tool, *args, **kwargs) -> str:
+    return _json(_call(tool, *args, **kwargs))
 
 
-def _run_picture(tool, *args) -> list:
+def _run_picture(tool, *args, **kwargs) -> list:
     from mcp.server.mcpserver import Image
 
-    answer, png = _call(tool, *args)
+    answer, png = _call(tool, *args, **kwargs)
     return [_json(answer), Image(data=png, format="png")]
 
 
@@ -420,7 +420,10 @@ def get_examples(
     predicted_label: Annotated[str | None, Field(description="Only crops predicted as this label.")] = None,
     errors_only: Annotated[bool, Field(description="Only misclassified crops (needs an experiment).")] = True,
     where: Where = "",
-    sort: Annotated[str, Field(description="most_confident, least_confident or dataset_order.")] = "most_confident",
+    sort: Annotated[str, Field(description=(
+        "most_confident, least_confident, errors_first (the misclassified crops first, most confident first, "
+        "then the right ones -- for when errors_only is False) or dataset_order. Ranks on score_of's score "
+        "when given, else the confidence."))] = "most_confident",
     limit: Top = agent_tools.DEFAULT_TOP,
     offset: Offset = 0,
     score_of: Annotated[str | None, Field(description=(
@@ -682,7 +685,9 @@ def make_mosaic(
     predicted_label: Annotated[str | None, Field(description="Only crops predicted as this label.")] = None,
     errors_only: Annotated[bool, Field(description="Only misclassified crops (needs an experiment).")] = False,
     where: Where = "",
-    sort: Annotated[str, Field(description="most_confident, least_confident or dataset_order.")] = "most_confident",
+    sort: Annotated[str, Field(description=(
+        "most_confident, least_confident, errors_first (the misclassified crops first, most confident first, "
+        "then the right ones) or dataset_order -- the Gallery's Order."))] = "most_confident",
     limit: Annotated[int, Field(description="Crops in the mosaic.", ge=1, le=400)] = 48,
     columns: Annotated[int, Field(description="Crops per row; 0 for a square-ish grid.", ge=0, le=40)] = 0,
     tile_size: Annotated[int, Field(description="Tile edge in pixels.", ge=48, le=512)] = 160,
