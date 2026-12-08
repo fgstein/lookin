@@ -1,10 +1,13 @@
-"""Regressions for two crashes the MCP endpoint hid behind
+"""Regressions for crashes the MCP endpoint hid behind
 "Error executing tool <name>", with nothing to tell the agent what went
 wrong: the wrappers that forward keyword arguments to a helper taking only
-*args, and the replicate spread that walked a dict of groups as a list.
+*args, a wrapper passing an argument its tool does not take, and the
+replicate spread that walked a dict of groups as a list.
 """
 from __future__ import annotations
 
+import ast
+import inspect
 import json
 import shutil
 from pathlib import Path
@@ -42,6 +45,38 @@ def ws(tmp_path, monkeypatch):
 
 
 # ---- the wrappers ------------------------------------------------------------
+
+def test_every_wrapper_call_fits_its_tool():
+    """A wrapper passing an argument its tool does not take raises a
+    TypeError, which _call does not turn into a ToolError: the agent only
+    sees "Error executing tool". Bind every _run / _run_picture / _call in
+    mcp_server against the tool's signature, without running anything."""
+    source = Path(mcp_server.__file__).read_text(encoding="utf-8")
+    checked, bad = 0, []
+    for node in ast.walk(ast.parse(source)):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ("_run", "_run_picture", "_call") and node.args):
+            continue
+        target = ast.unparse(node.args[0])
+        if target == "tool":        # the wrappers forwarding to each other
+            continue
+        if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+            continue
+        fn, args = eval(target, vars(mcp_server)), node.args[1:]
+        kwargs = {k.arg: None for k in node.keywords}
+        if fn is tools.for_experiments:
+            # its **kwargs accept anything: what matters is the tool it runs,
+            # called as tool(workspace_id, experiment, **kwargs)
+            target = ast.unparse(args[0])
+            fn, args = eval(target, vars(mcp_server)), [None, None]
+        try:
+            inspect.signature(fn).bind(*args, **kwargs)
+        except TypeError as ex:
+            bad.append(f"line {node.lineno}: {target}: {ex}")
+        checked += 1
+    assert checked > 50, checked
+    assert not bad, "\n".join(bad)
+
 
 def test_per_class_forwards_its_options(ws):
     """_run takes *args only: passing sort_by/top as keywords raised a
