@@ -78,6 +78,49 @@ def _rows(a_path, a_roles: dict, b_path, b_roles: dict) -> dict:
     return out
 
 
+def split_counts(cross: dict | None, split: str, what: str) -> list:
+    """(value, count) of one split's column of a profile's cross table
+    (class_by_split, source_by_split)."""
+    if not cross:
+        raise ValueError(f"No {what} by split in this profile (no split column?).")
+    if split not in cross["cols"]:
+        known = ", ".join(c for c in cross["cols"] if c != "(other)")
+        raise ValueError(f"No split {split!r} among the values listed: {known}.")
+    j = cross["cols"].index(split)
+    return [(row, counts[j]) for row, counts in zip(cross["rows"], cross["counts"]) if counts[j]]
+
+
+def compare_split(a_profile: dict, b_profile: dict, split: str) -> dict:
+    """Sources and classes of the rows of one split only, in two datasets:
+    a change confined to the test rows is diluted, sometimes invisible, in
+    the whole files' shares."""
+    out = {"rows_a": sum(n for _, n in split_counts(a_profile.get("source_by_split") or _split_column(a_profile), split, "rows")),
+           "rows_b": sum(n for _, n in split_counts(b_profile.get("source_by_split") or _split_column(b_profile), split, "rows")),
+           "same_content": a_profile.get("hash") == b_profile.get("hash")}
+    if a_profile.get("source_by_split") and b_profile.get("source_by_split"):
+        out["sources"] = _distribution(split_counts(a_profile["source_by_split"], split, "sources"),
+                                       split_counts(b_profile["source_by_split"], split, "sources"))
+    ma, mb = a_profile.get("mappings", {}), b_profile.get("mappings", {})
+    out["mappings"] = {name: _distribution(split_counts(ma[name].get("class_by_split"), split, "classes"),
+                                           split_counts(mb[name].get("class_by_split"), split, "classes"))
+                       for name in ma if name in mb}
+    out["mappings_only_a"] = [m for m in ma if m not in mb]
+    out["mappings_only_b"] = [m for m in mb if m not in ma]
+    for d in out["mappings"].values():
+        if d["js_divergence"] is not None and math.isnan(d["js_divergence"]):
+            d["js_divergence"] = None
+    return out
+
+
+def _split_column(profile: dict) -> dict | None:
+    """The splits summary as a one-row cross table, for a file without a
+    source column."""
+    splits = profile.get("splits")
+    if not splits:
+        return None
+    return {"rows": ["(all)"], "cols": [v for v, _ in splits["counts"]], "counts": [[n for _, n in splits["counts"]]]}
+
+
 def compare(a_path, a_profile: dict, b_path, b_profile: dict, rows: bool = True) -> dict:
     out = {"rows_a": a_profile.get("rows"), "rows_b": b_profile.get("rows"),
            "same_content": a_profile.get("hash") == b_profile.get("hash")}

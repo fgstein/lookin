@@ -33,7 +33,7 @@ from lookin.core.datasets import config as dcfg, fingerprint
 
 # Bumped whenever the shape or the meaning of a profile changes: a cached
 # profile of another version is recomputed rather than misread.
-PROFILE_VERSION = 3
+PROFILE_VERSION = 4
 # A class with fewer examples than this is "rare": too few to train on or
 # to measure a per-class metric with any confidence.
 RARE_CLASS_MIN = 10
@@ -72,6 +72,9 @@ def roles_for(columns: dict, header: list) -> dict:
     configured = list(columns.get(dcfg.ROLE_MAPPINGS) or [])
     roles[dcfg.ROLE_MAPPINGS] = [m for m in configured if m in present]
     missing += [m for m in configured if m not in present]
+    groups = list(columns.get(dcfg.ROLE_GROUPS) or [])
+    roles[dcfg.ROLE_GROUPS] = [g for g in groups if g in present]
+    missing += [g for g in groups if g not in present]
     roles["missing"] = missing
     return roles
 
@@ -199,6 +202,12 @@ def _instance_issues(p: dict) -> list:
     if q.get("duplicate_rows"):
         out.append(_issue(SEVERITY_WARNING, "duplicate_rows",
                           f"{q['duplicate_rows']:,} rows are exact copies of another row.", q["duplicate_rows"]))
+    for leak in p.get("leakage", []):
+        if leak["groups_across_splits"]:
+            pairs = ", ".join(f"{k}: {v:,}" for k, v in leak["by_split_pair"].items())
+            out.append(_issue(SEVERITY_ERROR, "split_leakage",
+                              f"{leak['groups_across_splits']:,} values of '{leak['column']}' have rows in more than "
+                              f"one split ({leak['rows_involved']:,} rows; {pairs}).", leak["groups_across_splits"]))
     if q.get("empty_images"):
         out.append(_issue(SEVERITY_WARNING, "empty_images",
                           f"{q['empty_images']:,} rows have no image path.", q["empty_images"]))
@@ -283,7 +292,8 @@ def compute(path, columns: dict, progress=None) -> dict:
     mappings = roles[dcfg.ROLE_MAPPINGS]
     split, source = roles[dcfg.ROLE_SPLIT], roles[dcfg.ROLE_SOURCE]
     say("Reading the labels")
-    text = _read_text_columns(path, mappings + [split, source])
+    groups = roles.get(dcfg.ROLE_GROUPS, [])
+    text = _read_text_columns(path, mappings + [split, source] + groups)
     p: dict = {
         "version": PROFILE_VERSION,
         "hash": content_hash,
@@ -295,6 +305,10 @@ def compute(path, columns: dict, progress=None) -> dict:
         p["sources"] = _value_summary(text[source])
     if split:
         p["splits"] = _value_summary(text[split])
+    if source and split:
+        # Sources x splits: which source the test rows come from is what
+        # the two marginals above cannot say.
+        p["source_by_split"] = _cross(text[source], text[split], [v for v, _ in p["sources"]["counts"]])
     p["mappings"] = {}
     for name in mappings:
         say(f"Counting classes of {name}")
@@ -318,6 +332,11 @@ def compute(path, columns: dict, progress=None) -> dict:
         quality["empty_images"] = int(images.isna().sum())
         quality["duplicate_images"] = int(images.dropna().duplicated().sum())
     p["quality"] = quality
+    if split and groups:
+        from lookin.core.datasets.leakage import split_leakage
+
+        say("Checking the splits for leakage")
+        p["leakage"] = split_leakage(text, split, groups)
     p["issues"] = _by_severity(_instance_issues(p))
     p["computed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     p["seconds"] = round(time.monotonic() - t0, 2)

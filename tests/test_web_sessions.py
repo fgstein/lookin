@@ -770,3 +770,92 @@ def test_gallery_orders_the_crops_by_confidence(example):
     with RequestScope(s):
         assert gallery.restore_view_state(state) == []
     assert gallery.order == cr.ORDER_ERRORS_FIRST and not gallery._filtered["correct"].iloc[0]
+
+
+def test_compare_several_experiments(example):
+    """The Compare tab's "Several experiments" mode: compares, renders every
+    section, opens a pattern's crops, and comes back from a snapshot."""
+    import time
+
+    app = WebApp()
+    s = _session(app, "m" * 24)
+    _load(s, example, [("baseline", str(example / "baseline_cnn_results.csv")),
+                       ("resnet", str(example / "finetuned_resnet_results.csv")),
+                       ("again", str(example / "baseline_cnn_results.csv"))])
+    compare = s.view("compare")
+
+    def act(fn):
+        with RequestScope(s):
+            fn()
+        for _ in range(1500):
+            if not any(j.busy for j in list(s._jobs.values())):
+                return
+            time.sleep(0.02)
+        raise AssertionError("still running")
+
+    act(lambda: render.AppActions(s).on_tab(tab="compare"))
+    act(lambda: compare.on_mode(value="many"))
+    assert compare.many.names() == ["baseline", "resnet", "again"]
+    act(compare.on_many_compare)
+    diff = compare.many.diff
+    assert diff is not None and diff.n_common > 0
+    # "again" is "baseline" read twice: they never differ
+    assert diff.shared_errors.loc["baseline", "baseline"] == diff.shared_errors.loc["baseline", "again"]
+    assert set(diff.patterns["pattern"]) <= {"000", "111", "101", "010"}
+    with RequestScope(s):
+        html = render.render_view(s, "compare")
+    assert "failed to render" not in html
+    assert "Patterns: who gets each crop right" in html and "Shared errors" in html
+    assert "Against baseline" in html and diff.against["baseline"] == "baseline"
+    # "again" is "baseline" read again: no change at all, on every draw
+    assert diff.against["candidates"]["again"]["accuracy"]["value"] == 0
+    act(lambda: compare.on_many_baseline(value="resnet"))
+    assert "Experiments changed" in compare.many.stale_html()
+    act(compare.on_many_compare)
+    assert compare.many.diff.against["baseline"] == "resnet"
+    with RequestScope(s):
+        assert "Against resnet" in render.render_view(s, "compare")
+    with RequestScope(s):
+        compare.on_many_pattern(pattern=diff.patterns.iloc[0]["pattern"])
+        compare.on_many_group(group="mixed")
+    assert s.dialogs
+
+    act(lambda: compare.on_many_check(name="again", value=False))
+    assert "Experiments changed" in compare.many.stale_html()
+    captured = s.view_state.capture()[vs.VIEWS][vs.COMPARE]
+    assert captured["mode"] == "many" and captured["many"]["picked"] == ["baseline", "resnet"]
+    assert captured["many"]["baseline"] == "resnet"
+    compare.mode, compare.many.picked = "two", None
+    with RequestScope(s):
+        compare.restore_view_state(captured)
+    assert compare.mode == "many" and compare.many.names() == ["baseline", "resnet"]
+
+
+def test_home_and_saved_selections_render(example, tmp_path):
+    """Home's table header follows the sort; the runs dialog lists saved
+    selections and a click selects their runs."""
+    from types import SimpleNamespace
+
+    from lookin.core import home_config as hc
+    from lookin.web.views.mlflow_dialogs import RunsDialog
+
+    app = WebApp()
+    s = _session(app, "h" * 24)
+    home = s.view("home")
+    with RequestScope(s):
+        html = home._workspaces_table()
+    assert "self.sort_by" not in html and ">Opened<" in html
+
+    cfg = hc.HomeConfig(tmp_path / "home_view.json")
+    cfg.save_selection("Refs", [{"uri": "http://a:5000", "run_id": "r1", "csv": ""},
+                                {"uri": "http://a:5000", "run_id": "r2", "csv": "test.csv"}])
+    dialog = RunsDialog.__new__(RunsDialog)
+    dialog.hub = SimpleNamespace(config=cfg, servers={})
+    dialog.s = SimpleNamespace(toast=lambda *a, **k: None)
+    dialog.selected, dialog.group_name = set(), ""
+    dialog.refresh = lambda: None
+    dialog.id = "dtest"
+    with RequestScope(s):
+        assert "Refs" in dialog._selections_html()
+        dialog.on_use_selection(name="Refs")
+    assert len(dialog.selected) == 2

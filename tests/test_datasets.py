@@ -317,3 +317,67 @@ def test_the_agent_answers_per_mapping_in_plain_json(shared):
         agent.get_dataset_rows("B", label="dog")
     with pytest.raises(ValueError, match="No dataset"):
         agent.get_dataset("nope")
+
+
+# ---- provenance, leakage, splits, listing -------------------------------------------
+
+def test_every_answer_says_which_file_and_a_rewrite_is_reported(shared):
+    import os
+
+    first = agent.get_dataset_stats("B")
+    assert first["file"]["rows"] == 60 and first["file"]["content_hash"] and first["file"]["modified"]
+    assert "previous_version" not in first["file"]
+    path = shared / "B.csv"
+    _frame(96, seed=1, classes=["cat", "dog"]).to_csv(path, index=False)
+    os.utime(path, ns=(time.time_ns(), time.time_ns() + 10**9))   # a new modification time, whatever the clock
+    stale = agent.get_dataset("B")
+    assert stale["file"]["changed_since_last_read"] and "after Lookin last read it" in stale["warnings"][0]
+    fresh = agent.get_dataset_stats("B")
+    assert fresh["file"]["rows"] == 96
+    assert fresh["file"]["previous_version"]["rows"] == 60
+    assert any("was rewritten" in w and "60 rows then, 96 now" in w for w in fresh["warnings"])
+
+
+def test_a_group_found_in_two_splits_is_a_leak(env):
+    root = env / "shared"
+    root.mkdir()
+    df = _frame(40)
+    df["img"] = [f"img{i // 4}" for i in range(40)]        # 4 crops per image; splits change every 7 rows
+    df.to_csv(root / "L.csv", index=False)
+    dcfg.add_folder(str(root))
+    dcfg.set_columns({**dcfg.DEFAULT_COLUMNS, dcfg.ROLE_GROUPS: ["img"]})
+    p = _index().compute(_p(root, "L.csv"))
+    leak = p["leakage"][0]
+    across = {f"img{i // 4}" for i in range(40)
+              if len({df["split"][j] for j in range(40) if df["img"][j] == f"img{i // 4}"}) > 1}
+    assert leak["groups_across_splits"] == len(across) > 0
+    assert any(i["code"] == "split_leakage" and i["severity"] == "error" for i in p["issues"])
+    out = agent.check_split_leakage("L", group_columns=["img", "uuid"])
+    by_col = {c["column"]: c for c in out["columns"]}
+    assert by_col["uuid"]["groups_across_splits"] == 0 and out["leaks_found"]
+    assert set(by_col["img"]["examples"][0]["rows_by_split"]) == {"train", "test"}
+    with pytest.raises(ValueError, match="No column 'nope'"):
+        agent.check_split_leakage("L", group_columns=["nope"])
+
+
+def test_sources_by_split_and_a_comparison_of_one_split(shared):
+    stats = agent.get_dataset_stats("A", sections=["source_by_split"])
+    table = stats["source_by_split"]
+    assert sum(sum(r[1:]) for r in table["rows"]) == 120
+    whole = agent.compare_datasets("A.csv", "shared/A/A_clean.csv")
+    test = agent.compare_datasets("A.csv", "shared/A/A_clean.csv", split="test")
+    a = _frame()
+    assert test["rows_a"] == int((a["split"] == "test").sum()) and test["split"] == "test"
+    assert test["mappings"][FINE]["only_in_a"] == ["bird"] and "rows_by_id" not in test
+    assert "rows_by_id" in whole
+    with pytest.raises(ValueError, match="No split 'nope'"):
+        agent.compare_datasets("A.csv", "shared/A/A_clean.csv", split="nope")
+
+
+def test_the_listing_filters_and_pages(shared):
+    assert agent.list_datasets()["total"] == 3
+    assert [d["name"] for d in agent.list_datasets(contains="clean")["datasets"]] == ["A_clean.csv"]
+    assert {d["name"] for d in agent.list_datasets(group="shared/A")["datasets"]} == {"A_clean.csv"}
+    page = agent.list_datasets(limit=2)
+    assert page["count"] == 2 and page["next_offset"] == 2 and page["matching"] == 3
+    assert agent.list_datasets(limit=2, offset=2)["count"] == 1

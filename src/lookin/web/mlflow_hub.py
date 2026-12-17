@@ -226,12 +226,35 @@ class MlflowHub:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def prepare_run(self, server: ServerState, run_id: str, then=None) -> None:
+        """What adding a run needs: the run itself -- fetched by id when the
+        listing does not hold it (an experiment not shown, an old run, as a
+        saved selection may name) -- and its CSVs listed. `then` runs once
+        both are known, or failed."""
+        if server.run_by_id(run_id) is not None or run_id in server.run_errors:
+            self.fetch_artifacts(server, run_id, then=then)
+            return
+
+        def work():
+            try:
+                server.pinned_runs[run_id] = mlf.get_run(server.uri, run_id)
+            except mlf.MlflowError as ex:
+                server.run_errors[run_id] = str(ex)
+            self.fetch_artifacts(server, run_id, then=then)
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _watch_loop(self) -> None:
         """Pick up hand edits of home_view.json, and retry servers that are down."""
         while not self._stop.wait(CONFIG_POLL_S):
             try:
                 if self.config.changed_on_disk():
                     self.config.reload()
+                    from lookin.core import file_cache
+                    file_cache.apply_setting(self.config.file_cache_mb)
+                    from lookin.core import mlflow_cache
+                    mlflow_cache.apply_limit_setting(self.config.download_cache_gb)
+                    mlflow_cache.trim_in_background()
                     self.sync_servers()
                     self.refresh()
                     continue

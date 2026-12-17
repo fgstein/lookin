@@ -311,6 +311,33 @@ def add_mlflow_run(workspace_id: str, run_id: str, server: str | None = None, cs
     return _workspace_out(find_workspace(fresh.id), **out)
 
 
+def add_run_selection(workspace_id: str, selection: str, download: bool = True, group: str = "") -> dict:
+    """Every run of a saved selection (the runs dialog's Saved selections)
+    added to a workspace, as its menu on Home does. A run that cannot be
+    added is reported and the others are added all the same."""
+    from lookin.core.home_config import HomeConfig
+
+    sel = HomeConfig().selection(selection)
+    if sel is None:
+        names = ", ".join(s["name"] for s in HomeConfig().selections) or "none"
+        raise ValueError(f"No saved selection {selection!r}. Saved selections: {names}.")
+    workspace = find_workspace(workspace_id)
+    added, problems = [], []
+    for run in sel["runs"]:
+        try:
+            out = add_mlflow_run(workspace.id, run["run_id"], server=run["uri"] or None, csv_path=run["csv"],
+                                 download=False, group=group)
+            added.extend(out.get("added", []))
+        except (ValueError, mlf.MlflowError) as ex:
+            problems.append(f"{run.get('name') or run['run_id']}: {ex}")
+    out = {"selection": selection, "added": added, "problems": problems}
+    if added and download:
+        out["download"] = download_workspace(workspace.id)
+    if not added:
+        raise ValueError(f"Nothing of {selection!r} could be added: " + "; ".join(problems))
+    return _workspace_out(find_workspace(workspace.id), **out)
+
+
 def remove_experiment(workspace_id: str, name: str) -> dict:
     workspace = find_workspace(workspace_id)
     if name not in [e.name for e in workspace.mount.experiments]:

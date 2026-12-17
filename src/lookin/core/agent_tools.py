@@ -49,6 +49,7 @@ from lookin.core import experiment_groups
 from lookin.core import library as lib
 from lookin.core import links
 from lookin.core import mlflow_client as mlf
+from lookin.core import multi_comparison as mc
 from lookin.core import slices as sl
 from lookin.core import workspace_sources
 from lookin.core.embedding_analysis import nearest_neighbours
@@ -160,12 +161,30 @@ def _entry(workspace_id: str) -> _Entry:
 
 
 def _experiment_name(entry: _Entry, name: str) -> str:
-    if name in entry.loaded.state.experiments:
+    """An experiment named exactly, by the MLflow run id it comes from, or
+    by a prefix of its name -- the last two only when they name exactly
+    one experiment: an ambiguous name is refused with the candidates,
+    never guessed."""
+    state = entry.loaded.state
+    if name in state.experiments:
         return name
+    every = [e.name for e in entry.loaded.workspace.mount.experiments]
+    if name not in every:
+        by_run = [e.name for e in entry.loaded.workspace.mount.experiments if name and e.mlflow_run_id == name]
+        by_prefix = [n for n in every if name and n.startswith(name)]
+        for found, how in ((by_run, "MLflow run"), (by_prefix, "prefix")):
+            if len(found) == 1:
+                name = found[0]
+                break
+            if len(found) > 1:
+                raise ValueError(f"{name!r} matches {len(found)} experiments by {how}: "
+                                 + ", ".join(found) + ". Give the full name.")
+        if name in state.experiments:
+            return name
     if name in entry.loaded.skipped:
         reason = next((w for w in entry.loaded.warnings if repr(name) in w), "")
         raise ValueError(f"Experiment {name!r} is in this workspace but is not loaded. {reason}".strip())
-    available = ", ".join(entry.loaded.state.experiments) or "none"
+    available = ", ".join(state.experiments) or "none"
     raise ValueError(f"No experiment named {name!r} in this workspace. Loaded experiments: {available}.")
 
 
@@ -326,6 +345,7 @@ def get_metrics(workspace_id: str, experiments: list | None = None, decision_rul
             m = _metrics(entry, name)
             row = {"experiment": name, "n_samples": m.n_samples, "n_classes": len(state.experiments[name].score_cols)}
             row.update({f: getattr(m, f) for f in SUMMARY_FIELDS})
+            row["crop_set"] = _crop_set(entry, name)
             rows.append(row)
         out = _context(entry, "metrics")
         if state.dataset is not None:
@@ -334,6 +354,22 @@ def get_metrics(workspace_id: str, experiments: list | None = None, decision_rul
         if entry.loaded.skipped:
             out["not_loaded"] = list(entry.loaded.skipped)
         return _clean(out)
+
+
+def _crop_set(entry: _Entry, name: str) -> str:
+    """A signature of the crops an experiment is scored on (its uuids that
+    the workspace's dataset, filtered, holds): two experiments with the same
+    signature -- in one workspace or two -- are scored on exactly the same
+    crops. Cached with the metrics."""
+    import hashlib
+
+    key = ("crop_set", name)
+    if key not in entry.metrics:
+        state = entry.loaded.state
+        uuids = sorted(state.merged(name)[state.dataset.columns.uuid_col].astype(str).unique())
+        digest = hashlib.sha256("\n".join(uuids).encode("utf-8")).hexdigest()[:16]
+        entry.metrics[key] = f"{len(uuids)}:{digest}"
+    return entry.metrics[key]
 
 
 def get_per_class(workspace_id: str, experiment: str, sort_by: str = "f1", ascending: bool = True,
@@ -1887,3 +1923,225 @@ def export_to_scope(workspace_id: str, experiment: str, pool: str, out_root: str
             raise ValueError("Nothing was written. " + " ".join(plan.blocking))
         result = de.write_export(plan)
         return _scope_out(entry, plan, result)
+
+
+def compare_several_experiments(workspace_id: str, experiments: list | None = None, crops: str = "",
+                                top: int = DEFAULT_TOP, offset: int = 0, baseline: str = "",
+                                resamples: int = 200) -> dict:
+    """The Compare tab's "Several experiments": per crop, which experiments
+    get it right; what every one gets right or wrong, what only one does,
+    the shared errors, the classes all get wrong -- and, with `crops`, the
+    crops of one group or pattern."""
+    with _lock:
+        entry = _entry(workspace_id)
+        state = entry.loaded.state
+        if state.dataset is None:
+            raise ValueError("This workspace has no dataset loaded.")
+        if experiments:
+            names = [_experiment_name(entry, n) for n in dict.fromkeys(experiments)]
+        else:
+            names = list(state.experiments)[:mc.MAX_EXPERIMENTS]
+        joined = mc.build(state, names)
+        diff = mc.compare(state, names, joined=joined)
+        cols = state.dataset.columns
+        out = _context(entry, "compare")
+        if not experiments and len(state.experiments) > mc.MAX_EXPERIMENTS:
+            out["warnings"].append(f"The workspace has {len(state.experiments)} experiments; the first "
+                                   f"{mc.MAX_EXPERIMENTS} are compared. Name them with `experiments`.")
+        if diff.n_excluded:
+            out["warnings"].append(f"{diff.n_excluded:,} crop(s) are covered by some experiments only and left "
+                                   f"out: everything here is on the {diff.n_common:,} every experiment covers.")
+        n = len(names)
+        patterns = []
+        for r in diff.patterns.head(_top(top)).itertuples():
+            patterns.append({"pattern": r.pattern, "right_in": [names[i] for i, ch in enumerate(r.pattern) if ch == "1"],
+                             "n": int(r.count), "share": float(r.share)})
+        per_class = [{"label": r.label, "n": int(r.n), "all_right": int(r.all_right), "mixed": int(r.mixed),
+                      "all_wrong": int(r.all_wrong), "at_least_one_right": float(r.oracle)}
+                     for r in diff.per_class.head(_top(top)).itertuples()]
+        out.update(
+            experiments=names, n_common=diff.n_common,
+            pattern_means=("one character per experiment, in the order of `experiments`: 1 = right, 0 = wrong"),
+            groups=diff.groups,
+            groups_mean={mc.GROUP_ALL_RIGHT: "every experiment right", mc.GROUP_MIXED: "some right, some wrong",
+                         mc.GROUP_ALL_WRONG_SAME: "every experiment wrong, all predicting the same class -- "
+                                                  "the likeliest labelling errors",
+                         mc.GROUP_ALL_WRONG_SPLIT: "every experiment wrong, in different ways"},
+            per_experiment=[{"experiment": name, "accuracy": diff.accuracy[name], "only_it_right": diff.only_right[name],
+                             "only_it_wrong": diff.only_wrong[name]} for name in names],
+            at_least_one_right=diff.oracle_accuracy, plurality_vote_accuracy=diff.majority_accuracy,
+            patterns=patterns, n_patterns=len(diff.patterns),
+            shared_errors={a: {b: int(diff.shared_errors.loc[a, b]) for b in names} for a in names},
+            per_class_worst_first=per_class,
+        )
+        if baseline:
+            out["against_baseline"] = _against_out(mc.against_baseline(joined, names, _experiment_name(entry, baseline),
+                                                                       resamples=resamples))
+        if crops:
+            if crops in mc.GROUPS:
+                rows = mc.rows_for_group(joined, crops)
+            elif len(crops) == n and set(crops) <= {"0", "1"}:
+                rows = mc.rows_for_pattern(joined, crops)
+            else:
+                raise ValueError(f"crops must be one of {', '.join(mc.GROUPS)} or a pattern of {n} characters "
+                                 f"0/1 (one per experiment, 1 = right); got {crops!r}.")
+            offset = max(0, int(offset or 0))
+            page = rows.iloc[offset: offset + _top(top)]
+            items = []
+            for _, r in page.iterrows():
+                items.append({"uuid": r[cols.uuid_col], "label": r[mc.COL_TRUE], "crop": r[cols.crop_col],
+                              "predictions": {name: {"predicted_label": r[mc.pred_col(i)],
+                                                     "confidence": r[mc.score_col(i)]} for i, name in enumerate(names)},
+                              "plurality_vote": r[mc.COL_MAJORITY],
+                              "open_url": links.link(entry.loaded.workspace.id, crop=str(r[cols.uuid_col]))})
+            out.update(crops_of=crops, n_crops=len(rows), offset=offset,
+                       next_offset=offset + len(items) if offset + len(items) < len(rows) else None, crops=items)
+        return _clean(out)
+
+
+def list_run_selections() -> dict:
+    """The MLflow run selections saved in the runs dialog (personal,
+    home_view.json)."""
+    from lookin.core.home_config import HomeConfig
+
+    return {"selections": [{"name": s["name"], "runs": s["runs"]} for s in HomeConfig().selections]}
+
+
+def _against_out(a: dict) -> dict:
+    """multi_comparison.against_baseline as an answer: per candidate, each
+    metric's change with its interval and p_not_positive."""
+    return {"baseline": a["baseline"], "resamples": a["resamples"],
+            "candidates": {name: {m: {k: v[k] for k in ("value", "low", "high", "p_not_positive", "baseline", "candidate")
+                                      if k in v} for m, v in c.items()} for name, c in a["candidates"].items()},
+            "best_share": a["best_share"], "best_share_of": a["best_metric"],
+            "best_share_means": "share of resamples where each experiment, baseline included, has the highest "
+                                + a["best_metric"] + " -- how settled the ranking is"}
+
+
+def compare_candidates(workspace_id: str, baseline: str, candidates: list, where: str = "",
+                       resamples: int = 200, cluster_column: str = "") -> dict:
+    """Several candidates against one baseline, on the crops they all cover,
+    every model scored on the same resamples: intervals comparable across
+    candidates, the share of resamples each is best, and the noise across
+    repeated runs computed once."""
+    from lookin.core import uncertainty as un
+
+    with _lock:
+        entry = _entry(workspace_id)
+        state = entry.loaded.state
+        cols = state.dataset.columns
+        base = _experiment_name(entry, baseline)
+        cands = [n for n in dict.fromkeys(_experiment_name(entry, c) for c in candidates) if n != base]
+        if not cands:
+            raise ValueError("Give at least one candidate other than the baseline.")
+        if len(cands) + 1 > mc.MAX_EXPERIMENTS:
+            raise ValueError(f"At most {mc.MAX_EXPERIMENTS - 1} candidates.")
+        names = [base] + cands
+        joined = mc.build(state, names)
+        out = _context(entry, "compare")
+        if where:
+            keep = set(_frame(state, base, where=where)[cols.uuid_col].astype(str))
+            joined = joined[joined[cols.uuid_col].astype(str).isin(keep)].reset_index(drop=True)
+            out["warnings"].append(f"Restricted to the {len(joined):,} common crops where {where}.")
+        clusters = None
+        if cluster_column:
+            frame = state.dataset.df.set_index(cols.uuid_col)
+            if cluster_column not in frame:
+                raise ValueError(f"No column {cluster_column!r} in the dataset.")
+            clusters = frame[cluster_column].reindex(joined[cols.uuid_col]).to_numpy()
+        a = mc.against_baseline(joined, names, base, resamples=resamples, clusters=clusters)
+        values = {}
+        for name in state.experiments:
+            m = _metrics(entry, name)
+            values[name] = {k: getattr(m, k) for k in un.COUNT_METRICS}
+        spread = [s for s in un.replicate_spread(values, state.groups) if set(s["members"]) & set(names)]
+        floor = ({s["group"]: {"n_replicates": len(s["members"]), **{m: v["sd"] for m, v in s["metrics"].items()}}
+                  for s in spread} or None)
+        out.update(n_common=len(joined), **_against_out(a), noise_floor=floor,
+                   noise_floor_means=("the spread (sd) of each metric across the runs of an experiment group holding "
+                                      "one of these experiments: a change smaller than about twice it is within the "
+                                      "training noise, whatever its interval says") if floor else None)
+        return _clean(out)
+
+
+CHECKPOINT_SUFFIXES = (".ckpt", ".pt", ".pth", ".safetensors", ".onnx")
+# Params shown by default: the ones that say which data a run saw.
+RUN_PARAM_HINTS = ("csv", "dataset", "data", "label", "split", "class")
+
+
+def get_run_config(run_ids: list, server: str | None = None, params_matching: list | None = None,
+                   checkpoints: bool = True) -> dict:
+    """What a run was: its dataset CSV (the param the Home page reads it
+    from) and that file in the shared dataset folders if it is there,
+    the params about data and labels, the results CSVs and checkpoints it
+    logged, and where TrainHub shows it. With several runs, which of them
+    share a dataset."""
+    from lookin.core.datasets.index import DatasetIndex
+    from lookin.core.home_config import HomeConfig
+
+    ids = [str(r).strip() for r in run_ids or [] if str(r).strip()]
+    if not ids:
+        raise ValueError("Give at least one MLflow run id.")
+    uri = _server_for_run(server)
+    param_key = HomeConfig(fallback_uri=mlf.default_tracking_uri()).dataset_param
+    hints = [h.lower() for h in (params_matching or RUN_PARAM_HINTS)]
+    index = DatasetIndex.get()
+    index.ensure_scanned()
+    runs, problems = {}, {}
+    for run_id in ids:
+        try:
+            run = mlf.get_run(uri, run_id)
+        except mlf.MlflowError as ex:
+            problems[run_id] = str(ex)
+            continue
+        dataset = workspace_sources.dataset_of_run(run, param_key)
+        entry = {"run_name": run.run_name, "status": run.status, "experiment_id": run.experiment_id,
+                 "started": _ms_to_iso(run.start_time), "user": run.user, "git_commit": run.git_commit or None,
+                 "dataset_param": param_key, "dataset_csv": dataset or None}
+        if dataset:
+            found = index.find(dataset) or index.find(Path(dataset).name)
+            if found is not None:
+                prof_ = index.profile_of(found.path)
+                entry["dataset_here"] = {"path": found.path, "relative_path": found.relative(),
+                                         "content_hash": (prof_ or {}).get("hash") or index.hash_of(found.path) or None,
+                                         "rows": (prof_ or {}).get("rows"),
+                                         "same_path": found.path == dataset,
+                                         "open_url": links.dataset_link(found.path)}
+            else:
+                entry["dataset_here"] = None
+        else:
+            entry["warnings"] = [f"The run has no {param_key!r} param: which CSV it used is not recorded where Lookin "
+                                 f"reads it (the Home page's dataset param setting)."]
+        entry["params"] = {k: v for k, v in sorted((run.params or {}).items())
+                           if any(h in k.lower() for h in hints)}
+        entry["params_total"] = len(run.params or {})
+        try:
+            csvs, npzs = mlf.list_csv_and_npz_artifacts(uri, run_id)
+            entry["results_csvs"] = [a.path for a in csvs]
+            entry["npz"] = [a.path for a in npzs]
+            if checkpoints:
+                found_ck = mlf.list_artifacts_by_suffix(uri, run_id, CHECKPOINT_SUFFIXES)
+                ck = [a.path for files in found_ck.values() for a in files]
+                entry["checkpoint_artifacts"] = ck
+        except mlf.MlflowError as ex:
+            entry["artifacts_error"] = str(ex)
+        trainhub = _trainhub_links(run_id)
+        entry["trainhub"] = trainhub
+        if checkpoints:
+            entry["has_checkpoint"] = bool(entry.get("checkpoint_artifacts")) or any(
+                t.get("kind") == "checkpoint_run" for t in trainhub)
+        runs[run_id] = entry
+    out = {"server": uri, "runs": runs}
+    if problems:
+        out["not_found"] = problems
+    if len(runs) > 1:
+        by_data: dict = {}
+        for run_id, e in runs.items():
+            here = e.get("dataset_here") or {}
+            key = here.get("content_hash") or e.get("dataset_csv") or "(not recorded)"
+            by_data.setdefault(key, []).append(run_id)
+        out["runs_by_dataset"] = [{"dataset": k, "runs": v} for k, v in by_data.items()]
+        out["runs_by_dataset_means"] = ("runs grouped by the content hash of their dataset CSV when the file is in the "
+                                        "shared folders, else by the CSV path the run recorded: one group means the "
+                                        "same dataset file -- the evaluated rows also depend on each run's split")
+    return _clean(out)

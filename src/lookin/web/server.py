@@ -56,6 +56,23 @@ class WebApp:
         self.experiments = list(experiments or [])
         self.store = SessionStore(self)
 
+    def paths_in_use(self) -> list:
+        """The files of the workspaces open in a tab: what the download
+        cache never deletes (core/mlflow_cache.py trim)."""
+        paths = []
+        for s in self.store.sessions():
+            if s.mode != "analysis":
+                continue
+            ws = s.current_workspace
+            if ws is not None:
+                for e in ws.mount.experiments:
+                    paths += [e.path, e.embeddings_path, e.prototypes_path]
+            for e in list(s.state.experiments.values()):
+                paths += [e.embeddings_path, e.model_prototypes_path]
+            sources = s.views.get("sources")
+            paths += [getattr(r, "path", None) for r in list(getattr(sources, "rows", []) or [])]
+        return [p for p in paths if p]
+
 
 def content_disposition(disposition: str, filename: str) -> str:
     """The header for a download named after something the user named (a
@@ -408,19 +425,31 @@ def create_app(webapp: WebApp, enable_mcp: bool = False, mcp_read_only: bool = F
 def run_web(host: str = "127.0.0.1", port: int = 8560, dataset: Optional[str] = None,
             experiments=None, library_dir: Optional[str] = None, enable_mcp: bool = True,
             mcp_read_only: bool = False, public_url: Optional[str] = None,
-            trainhub_url: Optional[str] = None) -> None:
+            trainhub_url: Optional[str] = None, cache_mb: Optional[int] = None,
+            download_cache_gb: Optional[float] = None) -> None:
     import uvicorn
 
-    from lookin.core import library, links, trainhub_links
+    from lookin.core import file_cache, library, links, mlflow_cache, trainhub_links
+    from lookin.core.home_config import HomeConfig
 
     if trainhub_url:
         trainhub_links.set_url(trainhub_url)
+    if cache_mb is not None:
+        file_cache.FileCache.get().set_budget(cache_mb, forced=True)
+    else:
+        file_cache.apply_setting(HomeConfig().file_cache_mb)
+    if download_cache_gb is not None:
+        mlflow_cache.set_limit_gb(download_cache_gb, forced=True)
+    else:
+        mlflow_cache.apply_limit_setting(HomeConfig().download_cache_gb)
 
     if library_dir:
         library.set_library_root(library_dir)
     url = f"http://{'127.0.0.1' if host in ('', '0.0.0.0', '*') else host}:{port}"
     links.set_base_url(public_url or url)
     webapp = WebApp(dataset=dataset, experiments=experiments)
+    mlflow_cache.set_in_use(webapp.paths_in_use)
+    mlflow_cache.trim_in_background()
     app = create_app(webapp, enable_mcp=enable_mcp, mcp_read_only=mcp_read_only)
     from lookin.web.render import warm_up
     warm_up()

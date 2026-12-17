@@ -90,7 +90,7 @@ Keys that are compared somewhere and must never be reworded:
   `uncertain`, `blurred`, ... -- written into the review files and accepted
   as is by the MCP tools; their labels live in `core/review_actions.py`
 - the dataset manager (`core/datasets/`): the column roles of
-  `config.ROLE_*` (`id`, `image`, `split`, `source`, `mappings` -- keys of
+  `config.ROLE_*` (`id`, `image`, `split`, `source`, `mappings`, `groups` -- keys of
   datasets.json, also stored per dataset in its overrides), MLflow link
   statuses (`mlflow_link.LINK_*`: `hash-matched`, `name-matched`, `parent-matched`, also
   CSS classes), issue severities and codes in `profile.py` (`error`,

@@ -103,6 +103,32 @@ def unselect_run(selected: set, server, run_id: str) -> None:
     selected -= {run_key(server.uri, run_id), *(run_csv_keys(server, run_id) or [])}
 
 
+# ---- saved selections (HomeConfig.selections) ------------------------------
+
+def selection_keys(selection: dict) -> list:
+    """The selection keys of a saved selection: a run key per whole run, a
+    CSV key per single CSV."""
+    keys = []
+    for r in (selection or {}).get("runs", []):
+        keys.append(csv_key(r["uri"], r["run_id"], r["csv"]) if r.get("csv") else run_key(r["uri"], r["run_id"]))
+    return keys
+
+
+def selection_runs(keys, servers: dict) -> list:
+    """What HomeConfig.save_selection stores for these selection keys, each
+    with its run's name when the run is known, so the file reads well."""
+    out = []
+    for key in sorted(keys):
+        kind, uri, run_id, path = parse_key(key)
+        if not kind:
+            continue
+        server = servers.get(uri)
+        run = server.run_by_id(run_id) if server is not None else None
+        out.append({"uri": uri, "run_id": run_id, "csv": path if kind == "csv" else "",
+                    "name": run.label() if run is not None else ""})
+    return out
+
+
 def _dc_from_dict(cls, raw: dict):
     known = cls.__dataclass_fields__
     return cls(**{k: v for k, v in raw.items() if k in known})
@@ -130,6 +156,11 @@ class ServerState:
     # run_id -> {"csvs": [...], "npzs": [...]} | {"error": str} | {"loading": True}
     artifacts: dict = field(default_factory=dict)
     last_try: float = 0.0
+    # Runs fetched by id because something asked for them that the listing
+    # does not hold: a saved selection's run in an experiment not shown, or
+    # older than the listing goes back. Consulted by run_by_id only.
+    pinned_runs: dict = field(default_factory=dict)   # run id -> mlf.Run
+    run_errors: dict = field(default_factory=dict)    # run id -> why fetching it by id failed
 
     @property
     def truncated(self) -> bool:
@@ -139,7 +170,12 @@ class ServerState:
         return next((e for e in self.experiments if e.experiment_id == experiment_id), None)
 
     def run_by_id(self, run_id: str):
-        return next((r for r in self.runs if r.run_id == run_id), None)
+        return next((r for r in self.runs if r.run_id == run_id), None) or self.pinned_runs.get(run_id)
+
+    def needs_run(self, run_id: str) -> bool:
+        """Whether `run_id` must be fetched by id before it is added: it is
+        in no listing, and no earlier attempt failed (see artifacts)."""
+        return self.run_by_id(run_id) is None and run_id not in self.run_errors
 
     def rebuild_runs(self) -> None:
         """Flatten runs_by_exp, one experiment after the other (by name).

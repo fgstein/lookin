@@ -26,13 +26,43 @@ The shape, with every key optional::
       "columns": [{"key": "params.backbone", "label": "backbone"},
                   {"key": "metrics.val_acc"}],
       "parallel_requests": 4,
-      "trainhub_url": "http://trainhub.lab:8420"
+      "trainhub_url": "http://trainhub.lab:8420",
+      "workspace_sort": "opened",
+      "group_sort": "created",
+      "file_cache_mb": 10240,
+      "download_cache_gb": 50,
+      "selections": [
+        {"name": "Reference runs",
+         "runs": [{"uri": "http://mlflow.lab:5000", "run_id": "...", "csv": "", "name": "..."}]}
+      ]
     }
 
 "grouping" is how the runs dialog groups the experiments it adds
 (core/experiment_groups.py): "by_run" puts the checkpoints of one run
 added together in one group, "none" groups nothing, "one" puts everything
 added at once in one new group.
+
+"group_sort" is the order of the groups themselves (GROUP_SORTS):
+"created" (the board's own order, oldest group first; for groups by
+dataset or tag, the one whose first workspace is oldest), "activity" (the
+group whose workspaces were opened or changed last first) or "name".
+
+"workspace_sort" is the order of the workspaces inside each group of the
+Home page (WORKSPACE_SORTS): "opened" (most recently opened first),
+"created" (newest first) or "name".
+
+"file_cache_mb" is how much memory the files Lookin read last may keep
+(core/file_cache.py), in MB; absent for the default, 0 to keep none.
+`lookin web --cache-mb` wins over it.
+
+"download_cache_gb" is how much disk the files downloaded from MLflow may
+take (core/mlflow_cache.py), in GB; absent for the default, 40 GB. Past it, the runs
+used least recently are deleted, except those of an open workspace.
+`lookin web --download-cache-gb` wins over it.
+
+"selections" are named sets of MLflow runs (or single CSVs of a run, when
+"csv" is given) saved from the runs dialog, so that runs added to many
+workspaces are picked once rather than one by one every time.
 
 "trainhub_url" is the TrainHub server whose runs, checkpoints and
 inferences get a badge next to the experiments made from the same MLflow
@@ -79,6 +109,17 @@ DEFAULT_PARALLEL_REQUESTS = 4
 MAX_PARALLEL_REQUESTS = 16
 MLFLOW_DEFAULT_EXPERIMENT = "Default"
 
+# The order of the workspaces inside each Home group. Keys compared in code
+# and stored in the file (see CLAUDE.md); the labels live in the view.
+SORT_OPENED = "opened"
+SORT_CREATED = "created"
+SORT_NAME = "name"
+WORKSPACE_SORTS = (SORT_OPENED, SORT_CREATED, SORT_NAME)
+GROUP_SORT_CREATED = "created"
+GROUP_SORT_ACTIVITY = "activity"
+GROUP_SORT_NAME = "name"
+GROUP_SORTS = (GROUP_SORT_CREATED, GROUP_SORT_ACTIVITY, GROUP_SORT_NAME)
+
 
 def _log(msg: str) -> None:
     print(f"[lookin] {msg}", flush=True)
@@ -100,6 +141,11 @@ def default_config(tracking_uri: str = "") -> dict:
         "columns": [],
         "parallel_requests": DEFAULT_PARALLEL_REQUESTS,
         "trainhub_url": "",
+        "workspace_sort": SORT_OPENED,
+        "group_sort": GROUP_SORT_CREATED,
+        "file_cache_mb": None,
+        "download_cache_gb": None,
+        "selections": [],
     }
 
 
@@ -164,12 +210,53 @@ def normalize(raw) -> dict:
                 entry["label"] = str(c["label"])
             columns.append(entry)
     cfg["columns"] = columns
+    if raw.get("workspace_sort") in WORKSPACE_SORTS:
+        cfg["workspace_sort"] = raw["workspace_sort"]
+    if raw.get("group_sort") in GROUP_SORTS:
+        cfg["group_sort"] = raw["group_sort"]
+    cfg["selections"] = _selections(raw.get("selections"))
+    try:
+        if raw.get("file_cache_mb") is not None:
+            cfg["file_cache_mb"] = max(0, int(raw["file_cache_mb"]))
+    except (TypeError, ValueError):
+        pass
+    try:
+        if raw.get("download_cache_gb") is not None:
+            cfg["download_cache_gb"] = max(0.0, float(raw["download_cache_gb"]))
+    except (TypeError, ValueError):
+        pass
     try:
         cfg["parallel_requests"] = max(1, min(MAX_PARALLEL_REQUESTS, int(raw.get("parallel_requests",
                                                                              DEFAULT_PARALLEL_REQUESTS))))
     except (TypeError, ValueError):
         pass
     return cfg
+
+
+def _selection_run(raw) -> Optional[dict]:
+    if not isinstance(raw, dict) or not str(raw.get("run_id", "")).strip():
+        return None
+    return {"uri": normalize_uri(str(raw.get("uri", ""))), "run_id": str(raw["run_id"]).strip(),
+            "csv": str(raw.get("csv") or ""), "name": str(raw.get("name") or "")}
+
+
+def _selections(raw) -> list:
+    """Named run selections; one per name (the last wins), runs without an
+    id dropped, and a selection left with no run dropped with them."""
+    out: dict = {}
+    for entry in raw if isinstance(raw, list) else []:
+        if not isinstance(entry, dict) or not str(entry.get("name", "")).strip():
+            continue
+        runs, seen = [], set()
+        for r in entry.get("runs") or []:
+            run = _selection_run(r)
+            if run and (run["uri"], run["run_id"], run["csv"]) not in seen:
+                seen.add((run["uri"], run["run_id"], run["csv"]))
+                runs.append(run)
+        if runs:
+            name = str(entry["name"]).strip()
+            out[name] = {"name": name, "runs": runs}
+    return list(out.values())
 
 
 def _mutator(method):
@@ -422,6 +509,94 @@ class HomeConfig:
         url = normalize_uri(url)
         self.data["trainhub_url"] = url if url.lower().startswith(("http://", "https://")) else ""
         self.save()
+
+
+    # ---- the Home page's workspaces ----------------------------------------
+
+    @property
+    def workspace_sort(self) -> str:
+        value = self.data.get("workspace_sort", SORT_OPENED)
+        return value if value in WORKSPACE_SORTS else SORT_OPENED
+
+    @_mutator
+    def set_workspace_sort(self, value: str) -> None:
+        if value in WORKSPACE_SORTS and self.data.get("workspace_sort") != value:
+            self.data["workspace_sort"] = value
+            self.save()
+
+    @property
+    def group_sort(self) -> str:
+        value = self.data.get("group_sort", GROUP_SORT_CREATED)
+        return value if value in GROUP_SORTS else GROUP_SORT_CREATED
+
+    @_mutator
+    def set_group_sort(self, value: str) -> None:
+        if value in GROUP_SORTS and self.data.get("group_sort") != value:
+            self.data["group_sort"] = value
+            self.save()
+
+    # ---- the file cache -----------------------------------------------------
+
+    @property
+    def file_cache_mb(self):
+        """MB the file cache may hold, or None for the default."""
+        return self.data.get("file_cache_mb")
+
+    @_mutator
+    def set_file_cache_mb(self, mb) -> None:
+        value = None if mb is None else max(0, int(mb))
+        if self.data.get("file_cache_mb") != value:
+            self.data["file_cache_mb"] = value
+            self.save()
+
+    @property
+    def download_cache_gb(self):
+        """GB the MLflow downloads may take on disk, or None for no limit."""
+        return self.data.get("download_cache_gb")
+
+    @_mutator
+    def set_download_cache_gb(self, gb) -> None:
+        value = None if gb is None else max(0.0, float(gb))
+        if self.data.get("download_cache_gb") != value:
+            self.data["download_cache_gb"] = value
+            self.save()
+
+    # ---- saved run selections ------------------------------------------------
+
+    @property
+    def selections(self) -> list:
+        return self.data["selections"]
+
+    def selection(self, name: str) -> Optional[dict]:
+        return next((s for s in self.selections if s["name"] == name), None)
+
+    @_mutator
+    def save_selection(self, name: str, runs: list) -> bool:
+        """Save (or replace) a selection. `runs` are {"uri", "run_id",
+        "csv", "name"} dicts; "csv" empty for the whole run."""
+        name = (name or "").strip()
+        fresh = _selections([{"name": name, "runs": runs}])
+        if not fresh:
+            return False
+        self.data["selections"] = [s for s in self.selections if s["name"] != name] + fresh
+        return self.save()
+
+    @_mutator
+    def delete_selection(self, name: str) -> bool:
+        kept = [s for s in self.selections if s["name"] != name]
+        if len(kept) == len(self.selections):
+            return False
+        self.data["selections"] = kept
+        return self.save()
+
+    @_mutator
+    def rename_selection(self, name: str, new_name: str) -> bool:
+        new_name = (new_name or "").strip()
+        entry = self.selection(name)
+        if entry is None or not new_name or (new_name != name and self.selection(new_name) is not None):
+            return False
+        entry["name"] = new_name
+        return self.save()
 
 
 def column_label(column: dict) -> str:

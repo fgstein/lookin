@@ -186,6 +186,7 @@ class MetricsView(GroupActions, RebuildView):
                 f'{h.button("Select all", act_attr=self.a("select_all"), small=True, kind="ghost", icon_name="check")}'
                 f'{h.button("Select none", act_attr=self.a("select_none"), small=True, kind="ghost", icon_name="x")}'
                 f'{h.button("Sort A-Z", act_attr=self.a("sort_az"), small=True, kind="ghost", icon_name="list")}'
+                f'{self._fold_all_button(unit_list)}'
                 f'{groups_switch(self.target, state)}</div>')
         if self._has_rules():
             head += (f'<div class="row-wrap"><span class="small muted">Decision rules</span>'
@@ -193,6 +194,18 @@ class MetricsView(GroupActions, RebuildView):
                      f'{h.info_btn("decision-rule-many")}'
                      f'<span class="small muted">{"Each experiment with a rule appears twice: its plain argmax in a lighter shade." if self.rule_mode == RULES_BOTH else ""}</span></div>')
         return f'<section class="card"><div class="card-b">{head}<div class="mx-list">{"".join(rows)}</div></div></section>'
+
+    def _fold_all_button(self, unit_list: list) -> str:
+        """One button for every experiment group of the picker: collapse
+        them all while any is open, else expand them all."""
+        ids = {group.id for group, _ in unit_list if group is not None}
+        if not ids:
+            return ""
+        if ids <= self.folded_groups:
+            return h.button("Expand groups", act_attr=self.a("unfold_all"), small=True, kind="ghost",
+                            icon_name="chev-down", title="Show the experiments of every group")
+        return h.button("Collapse groups", act_attr=self.a("fold_all"), small=True, kind="ghost",
+                        icon_name="chev-up", title="Fold every group to its one row")
 
     @staticmethod
     def _arrows(act_up: str, act_down: str, first: bool, last: bool, suffix: str = "") -> str:
@@ -271,6 +284,15 @@ class MetricsView(GroupActions, RebuildView):
 
     def on_fold_group(self, group: str = "", **_):
         self.folded_groups ^= {group}
+        self.refresh()
+
+    def on_fold_all(self, **_):
+        self.folded_groups = {g.id for g, _ in eg.units(list(self.state.experiments), self.state.groups)
+                              if g is not None}
+        self.refresh()
+
+    def on_unfold_all(self, **_):
+        self.folded_groups = set()
         self.refresh()
 
     def on_select_all(self, **_):
@@ -977,6 +999,7 @@ class MetricsView(GroupActions, RebuildView):
             "order": list(self.state.experiments),
             "focus": self.class_focus.view_state(),
             "rules": self.rule_mode,
+            "folded_groups": sorted(self.folded_groups),
         }
 
     def restore_view_state(self, state: dict) -> list:
@@ -998,6 +1021,9 @@ class MetricsView(GroupActions, RebuildView):
             self.metric = metric
         if state.get("rules") in dict(RULE_MODES):
             self.rule_mode = state["rules"]
+        folded = state.get("folded_groups")
+        if isinstance(folded, list):
+            self.folded_groups = {g for g in folded if isinstance(g, str)}
         target = state.get("curve_target")
         if isinstance(target, str) and target:
             dataset = self.state.dataset

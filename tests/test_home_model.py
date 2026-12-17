@@ -98,3 +98,62 @@ def test_a_run_whose_csvs_are_not_listed_is_selected_whole(server):
 def test_a_workspace_keeps_its_badge_colour():
     assert hv.workspace_color("lkw-abc") == hv.workspace_color("lkw-abc")
     assert hv.workspace_color("lkw-abc").startswith("#")
+
+
+def test_a_saved_selection_turns_back_into_selection_keys():
+    from lookin.web.home_model import csv_key, run_key, selection_keys, selection_runs
+
+    keys = {run_key("http://a:5000", "r1"), csv_key("http://a:5000", "r2", "out/test.csv")}
+    runs = selection_runs(keys, {})
+    assert {(r["run_id"], r["csv"]) for r in runs} == {("r1", ""), ("r2", "out/test.csv")}
+    assert set(selection_keys({"runs": runs})) == keys
+
+
+def test_home_sorts_workspaces_by_name_creation_or_last_opened():
+    from types import SimpleNamespace
+
+    from lookin.core import home_config as hc
+    from lookin.web.views.home import HomeView
+
+    def ws(i, name, created, updated):
+        return SimpleNamespace(id=i, label=lambda n=name: n, created_at=created, updated_at=updated)
+
+    items = [ws("1", "run 10", "2026-01-03T00:00:00", "2026-01-01T00:00:00"),
+             ws("2", "Run 2", "2026-01-01T00:00:00", "2026-01-05T00:00:00"),
+             ws("3", "old", "", "2025-01-01T00:00:00")]
+    opened = {"3": "2026-02-01T00:00:00"}
+
+    def order(sort):
+        view = SimpleNamespace(sort_by=sort, index=SimpleNamespace(last_opened=opened.get))
+        view._stamp = lambda w: HomeView._stamp(view, w)
+        return [w.id for w in HomeView._sorted(view, items)]
+
+    assert order(hc.SORT_NAME) == ["3", "2", "1"]           # "Run 2" before "run 10", case ignored
+    assert order(hc.SORT_CREATED) == ["1", "2", "3"]        # no creation date: its last write
+    assert order(hc.SORT_OPENED) == ["3", "2", "1"]
+
+
+def test_home_sorts_groups_by_creation_activity_or_name():
+    from types import SimpleNamespace
+
+    from lookin.core import home_config as hc
+    from lookin.web.views.home import order_groups
+
+    def ws(i, created, updated):
+        return SimpleNamespace(id=i, created_at=created, updated_at=updated)
+
+    a = ws("a", "2026-01-01T00:00:00", "2026-01-02T00:00:00")
+    b = ws("b", "2026-02-01T00:00:00", "2026-02-02T00:00:00")
+    c = ws("c", "2025-06-01T00:00:00", "2025-06-02T00:00:00")
+    opened = {"c": "2026-03-01T00:00:00"}         # the oldest, opened last
+    board = [("g1", "group 10", "", [a], 1, True), ("g2", "Group 2", "", [b], 1, True),
+             ("g3", "empty", "", [], 0, True), ("g4", "z", "", [c], 1, True)]
+
+    def ids(groups):
+        return [g[0] for g in groups]
+
+    assert ids(order_groups(board, hc.GROUP_SORT_CREATED, opened.get)) == ["g1", "g2", "g3", "g4"]
+    assert ids(order_groups(board, hc.GROUP_SORT_NAME, opened.get)) == ["g3", "g2", "g1", "g4"]
+    assert ids(order_groups(board, hc.GROUP_SORT_ACTIVITY, opened.get)) == ["g4", "g2", "g1", "g3"]
+    by_dataset = [("d:x", "x.csv", "", [b], 1, False), ("d:y", "y.csv", "", [a, c], 2, False)]
+    assert ids(order_groups(by_dataset, hc.GROUP_SORT_CREATED, opened.get)) == ["d:y", "d:x"]

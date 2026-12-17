@@ -49,10 +49,13 @@ ROLE_IMAGE = "image"
 ROLE_SPLIT = "split"
 ROLE_SOURCE = "source"
 ROLE_MAPPINGS = "mappings"
+# Columns whose rows must all sit in one split (an image id, a sequence id):
+# a value found in two splits is a leak (see leakage.py).
+ROLE_GROUPS = "groups"
 SINGLE_ROLES = (ROLE_ID, ROLE_IMAGE, ROLE_SPLIT, ROLE_SOURCE)
 
 DEFAULT_COLUMNS = {ROLE_ID: "uuid", ROLE_IMAGE: "crop", ROLE_SPLIT: "split", ROLE_SOURCE: "source",
-                   ROLE_MAPPINGS: ["mapped_class_label"]}
+                   ROLE_MAPPINGS: ["mapped_class_label"], ROLE_GROUPS: []}
 # Label mapping tables kept beside the datasets: CSVs, but not datasets.
 DEFAULT_EXCLUDE = ["*/mappings/*", "mappings/*"]
 
@@ -76,8 +79,9 @@ def _columns(raw, base: dict = None) -> dict:
     for key in SINGLE_ROLES:
         if isinstance(raw.get(key), str):
             out[key] = raw[key].strip()
-    if isinstance(raw.get(ROLE_MAPPINGS), list):
-        out[ROLE_MAPPINGS] = list(dict.fromkeys(str(m).strip() for m in raw[ROLE_MAPPINGS] if str(m).strip()))
+    for key in (ROLE_MAPPINGS, ROLE_GROUPS):
+        if isinstance(raw.get(key), list):
+            out[key] = list(dict.fromkeys(str(m).strip() for m in raw[key] if str(m).strip()))
     return out
 
 
