@@ -123,9 +123,9 @@ def test_a_download_registers_its_run_and_dates_it(monkeypatch):
     assert (mlflow_cache.artifacts_dir() / "r1").stat().st_mtime > time.time() - 60
 
 
-def test_forty_gb_by_default_the_command_line_wins_and_the_setting_is_kept(tmp_path):
+def test_no_limit_by_default_the_command_line_wins_and_the_setting_is_kept(tmp_path):
     mlflow_cache.apply_limit_setting(None)
-    assert mlflow_cache.limit_gb() == 40
+    assert mlflow_cache.limit_gb() is None
     mlflow_cache.set_limit_gb(20, forced=True)
     mlflow_cache.apply_limit_setting(5)
     assert mlflow_cache.limit_gb() == 20 and mlflow_cache.usage()["forced"]

@@ -57,8 +57,9 @@ class WebApp:
         self.store = SessionStore(self)
 
     def paths_in_use(self) -> list:
-        """The files of the workspaces open in a tab: what the download
-        cache never deletes (core/mlflow_cache.py trim)."""
+        """The files of the workspaces open in a tab or loaded by the MCP
+        endpoint: what the download cache never deletes (core/mlflow_cache.py
+        trim)."""
         paths = []
         for s in self.store.sessions():
             if s.mode != "analysis":
@@ -71,6 +72,9 @@ class WebApp:
                 paths += [e.embeddings_path, e.model_prototypes_path]
             sources = s.views.get("sources")
             paths += [getattr(r, "path", None) for r in list(getattr(sources, "rows", []) or [])]
+        # And those of the workspaces an agent has loaded through the MCP endpoint.
+        from lookin.core import agent_tools
+        paths += agent_tools.paths_in_use()
         return [p for p in paths if p]
 
 

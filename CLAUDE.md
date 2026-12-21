@@ -107,6 +107,13 @@ Keys that are compared somewhere and must never be reworded:
   `most_confident`, `least_confident`, `errors_first` -- the Gallery's
   "Order" dropdown (stored in snapshots) and the `sort` of the MCP
   `get_examples` / `make_mosaic`
+- the Compare tab's modes (`web/views/compare.py` `MODE_*`): `two`, `many`
+  -- stored in snapshots; the crop groups of `core/multi_comparison.py`
+  `GROUP_*`: `all_right`, `mixed`, `all_wrong_same`, `all_wrong_split` --
+  the `crops` argument of the MCP `compare_several_experiments`
+- the Home page's sorts (`core/home_config.py`): `WORKSPACE_SORTS`
+  (`opened`, `created`, `name`) and `GROUP_SORTS` (`created`, `activity`,
+  `name`) -- stored in home_view.json
 - class labels themselves come from the user's CSV: never translate or
   normalize them
 - manual page ids (`core/manual/pages_*.py`, e.g. `f1`, `roc-auc`): every

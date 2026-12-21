@@ -689,7 +689,9 @@ class HomeView(View):
         """The top bar's chip: memory and disk the caches hold, of their
         limits. Opens the Caches dialog."""
         st = fc.FileCache.get().stats()
-        disk = mlflow_cache.usage(max_age=10)
+        # Counting walks the whole downloads folder: at most once a minute
+        # from the top bar (a download or a trim makes the next one count).
+        disk = mlflow_cache.usage(max_age=60)
         limit = disk["limit_gb"]
         ram = f'RAM {_mb(st["used_mb"])} / {_mb(st["budget_mb"])}' if st["budget_mb"] else "RAM off"
         drive = (f'Disk {h.human_size(disk["bytes"])} / {_gb(limit)}' if limit is not None
@@ -1369,12 +1371,12 @@ class FileCacheDialog(Dialog):
                     "and goes once it is not")
         gb_note = ("Set by `lookin web --download-cache-gb` when this server was started: a change here is saved "
                    "but applies at the next start without that option." if disk["forced"] else
-                   f"Empty for the default ({_gb(mlflow_cache.DEFAULT_GB)}), 0 to keep only what is open. "
+                   "Empty for no limit (the default): nothing is ever deleted. 0 keeps only what is open. "
                    "A smaller limit applies at once.")
         downloads = (f'<div class="subhead">Downloads</div>'
                      f'<p class="small">The files downloaded from MLflow stay on this machine\'s disk '
                      f'({h.e(str(mlflow_cache.artifacts_dir()))}). Past the limit, the runs used least recently are '
-                     f'deleted -- never those of a workspace open in a tab -- and downloaded again when a workspace '
+                     f'deleted -- never those of a workspace open in a tab or loaded by an agent -- and downloaded again when a workspace '
                      f'needs them, which takes the server being reachable.</p>'
                      f'<p class="small mono">{h.e(used)}{h.e(over)}</p>')
         error = f'<div class="small" style="color:var(--err-ink)">{h.e(self.error)}</div>' if self.error else ""

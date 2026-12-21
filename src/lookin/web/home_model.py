@@ -6,6 +6,7 @@ and the process-wide hub that keeps the listings fresh (mlflow_hub.py).
 """
 from __future__ import annotations
 
+import time
 from dataclasses import asdict, dataclass, field
 from typing import Optional
 
@@ -13,6 +14,8 @@ from lookin.core import mlflow_client as mlf
 from lookin.core import workspace_sources as wss
 
 KEY_SEP = "\t"   # never in a URI, a run id or an artifact path
+# A run that could not be fetched by id is tried again after this long.
+RUN_RETRY_S = 30.0
 
 # Workspace badge colours (Material 200 tones). Chosen by the workspace id,
 # so a workspace keeps its colour whatever else is created or deleted.
@@ -161,6 +164,7 @@ class ServerState:
     # older than the listing goes back. Consulted by run_by_id only.
     pinned_runs: dict = field(default_factory=dict)   # run id -> mlf.Run
     run_errors: dict = field(default_factory=dict)    # run id -> why fetching it by id failed
+    run_error_at: dict = field(default_factory=dict)  # run id -> when (time.monotonic())
 
     @property
     def truncated(self) -> bool:
@@ -174,8 +178,13 @@ class ServerState:
 
     def needs_run(self, run_id: str) -> bool:
         """Whether `run_id` must be fetched by id before it is added: it is
-        in no listing, and no earlier attempt failed (see artifacts)."""
-        return self.run_by_id(run_id) is None and run_id not in self.run_errors
+        in no listing, and no attempt failed in the last RUN_RETRY_S -- the
+        one just made, whose error the caller then reports. An older failure
+        (the server was down) is tried again."""
+        if self.run_by_id(run_id) is not None:
+            return False
+        failed_at = self.run_error_at.get(run_id)
+        return failed_at is None or time.monotonic() - failed_at > RUN_RETRY_S
 
     def rebuild_runs(self) -> None:
         """Flatten runs_by_exp, one experiment after the other (by name).

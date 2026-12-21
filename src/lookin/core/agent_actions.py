@@ -334,7 +334,8 @@ def add_run_selection(workspace_id: str, selection: str, download: bool = True, 
     if added and download:
         out["download"] = download_workspace(workspace.id)
     if not added:
-        raise ValueError(f"Nothing of {selection!r} could be added: " + "; ".join(problems))
+        raise ValueError(f"Nothing of {selection!r} could be added: "
+                         + ("; ".join(problems) or "every run of it is already in this workspace."))
     return _workspace_out(find_workspace(workspace.id), **out)
 
 

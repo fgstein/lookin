@@ -54,7 +54,7 @@ def main(argv: list[str] | None = None) -> None:
         "--download-cache-gb", type=float, default=None, metavar="GB",
         help="Disk the files downloaded from MLflow may take: past it, the runs used least recently are "
              "deleted (never those of an open workspace) and downloaded again when needed. Wins over the "
-             "Home page's setting; default 40 GB.",
+             "Home page's setting; no limit by default.",
     )
     web_parser.add_argument(
         "--no-mcp", action="store_false", dest="mcp",

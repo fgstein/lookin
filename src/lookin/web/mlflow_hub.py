@@ -231,15 +231,18 @@ class MlflowHub:
         listing does not hold it (an experiment not shown, an old run, as a
         saved selection may name) -- and its CSVs listed. `then` runs once
         both are known, or failed."""
-        if server.run_by_id(run_id) is not None or run_id in server.run_errors:
+        if not server.needs_run(run_id):
             self.fetch_artifacts(server, run_id, then=then)
             return
 
         def work():
             try:
                 server.pinned_runs[run_id] = mlf.get_run(server.uri, run_id)
+                server.run_errors.pop(run_id, None)
+                server.run_error_at.pop(run_id, None)
             except mlf.MlflowError as ex:
                 server.run_errors[run_id] = str(ex)
+                server.run_error_at[run_id] = time.monotonic()
             self.fetch_artifacts(server, run_id, then=then)
 
         threading.Thread(target=work, daemon=True).start()
