@@ -13,9 +13,11 @@ Also the *offline* half of the Home page: the last runs listing fetched
 from each server is kept here, so a server that is down still shows what it
 held (greyed, read-only) instead of an empty table.
 
-The downloads are held to a size (40 GB unless `lookin web
---download-cache-gb` or the Home page's setting says otherwise): past it, whole runs go, the least recently used
-first -- see trim. A run whose files an open workspace uses, or that is
+The downloads can be held to a size (`lookin web --download-cache-gb` or
+the Home page's setting; no limit unless one is set): past it, whole runs
+go, the least recently used first -- see trim. Opt-in, because a run that
+went needs its MLflow server to come back, and a machine cut off from it
+would lose the workspace. A run whose files an open workspace uses, or that is
 being downloaded, never goes. A run that went is downloaded again the next
 time a workspace needs it, as one never downloaded is.
 """
@@ -115,6 +117,7 @@ def download_cached(uri: str, run_id: str, artifact_path: str, expected_size=Non
             if not _downloading[run_id]:
                 del _downloading[run_id]
     _touch(artifacts_dir() / run_id)
+    _forget_usage()
     return dest
 
 
@@ -148,13 +151,14 @@ def _download(uri, run_id, artifact_path, dest, expected_size, progress) -> None
 # ---------------------------------------------------------------------------
 
 GB = 1024 ** 3
-DEFAULT_GB = 40.0
+# None: no limit, the default -- deleting is opt-in (see the module docstring).
+DEFAULT_GB: Optional[float] = None
 # A ".part" file older than this is what a killed process left, not a
 # download in progress.
 STALE_PART_S = 3600.0
 
 _limit_lock = threading.Lock()
-_limit_gb: Optional[float] = DEFAULT_GB  # None: no limit (only tests use it)
+_limit_gb: Optional[float] = DEFAULT_GB  # None: no limit
 _limit_forced = False                   # set by the command line: the setting is ignored
 _downloading: dict = {}                 # run id -> downloads in progress
 _in_use: Optional[Callable[[], Iterable[str]]] = None
@@ -174,8 +178,8 @@ def set_limit_gb(gb, forced: bool = False) -> None:
 
 
 def apply_limit_setting(gb) -> None:
-    """The limit of home_view.json ("download_cache_gb"; None for the
-    default), unless `lookin web --download-cache-gb` set one."""
+    """The limit of home_view.json ("download_cache_gb"; None for no
+    limit, the default), unless `lookin web --download-cache-gb` set one."""
     set_limit_gb(DEFAULT_GB if gb is None else gb)
 
 
@@ -268,13 +272,19 @@ def _paths_in_use() -> set:
         return set()
 
 
+def _forget_usage() -> None:
+    """The next usage() counts again: the downloads changed."""
+    global _usage_memo
+    _usage_memo = (0.0, 0, 0)
+
+
 def usage(max_age: float = 0.0) -> dict:
     """What the downloads hold, for the Home page -- counted again unless
     it was counted less than `max_age` seconds ago (the top bar, redrawn
     often, takes a count a few seconds old)."""
     global _usage_memo
     when, count, size = _usage_memo
-    if not max_age or time.monotonic() - when > max_age:
+    if not max_age or not when or time.monotonic() - when > max_age:
         runs = _run_folders()
         count, size = len(runs), sum(r[1] for r in runs)
         _usage_memo = (time.monotonic(), count, size)
@@ -329,6 +339,8 @@ def trim(keep: Iterable[str] = ()) -> dict:
              "the rest is open or being downloaded")
     _last_trim.clear()
     _last_trim.update(out, at=time.time())
+    if removed:
+        _forget_usage()
     return out
 
 

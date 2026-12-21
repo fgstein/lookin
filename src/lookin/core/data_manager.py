@@ -267,8 +267,10 @@ def read_dataset_split(dataset: "Dataset", column: str, value: str) -> pd.DataFr
         header = pd.read_csv(path, nrows=0).columns
     if column not in header:
         raise ValueError(f"The dataset CSV has no column '{column}'.")
+    # A list, not a lambda: the file cache keys a read on its options.
     df = _read_csv_with_progress(path, None, dtype={columns.uuid_col: str},
-                                 usecols=lambda c: c in wanted, **_label_na_options(path, columns.label_col))
+                                 usecols=[c for c in header if c in wanted],
+                                 **_label_na_options(path, columns.label_col))
     df = df[df[column].astype(str) == str(value)].reset_index(drop=True)
     df[columns.uuid_col] = _uuids_as_str(df[columns.uuid_col])
     df[columns.label_col] = _labels_as_str(df[columns.label_col])

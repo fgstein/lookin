@@ -105,6 +105,10 @@ WorkspaceId = Annotated[str, Field(description="Workspace id (e.g. 'lkw-3kq9xd')
 ExperimentName = Annotated[str, Field(description=(
     "Experiment name, as listed by get_workspace or get_metrics -- or the MLflow run id it comes from, or a "
     "prefix of its name, when either names exactly one experiment."))]
+# For the tools that change an experiment (remove, rename, recolour, regroup, revert): the exact name
+# only -- a run id or a prefix is resolved by the reading tools, never guessed for a change.
+ExactExperimentName = Annotated[str, Field(description=(
+    "The experiment's exact name, as listed by get_workspace or get_metrics."))]
 Experiments = Annotated[list[str] | None, Field(
     description="Experiment names to include. Omit for every experiment of the workspace.")]
 Top = Annotated[int, Field(description="Maximum number of rows to return.", ge=1, le=agent_tools.MAX_TOP)]
@@ -962,19 +966,19 @@ def add_run_selection(
     return _run(actions.add_run_selection, workspace_id, selection=selection, download=download, group=group)
 
 
-def remove_experiment(workspace_id: WorkspaceId, name: ExperimentName) -> str:
+def remove_experiment(workspace_id: WorkspaceId, name: ExactExperimentName) -> str:
     """Take an experiment out of a workspace. Its files are not deleted."""
     return _run(actions.remove_experiment, workspace_id, name)
 
 
-def rename_experiment(workspace_id: WorkspaceId, name: ExperimentName, new_name: str) -> str:
+def rename_experiment(workspace_id: WorkspaceId, name: ExactExperimentName, new_name: str) -> str:
     """Rename an experiment of a workspace."""
     return _run(actions.rename_experiment, workspace_id, name, new_name)
 
 
 def set_experiment_color(
     workspace_id: WorkspaceId,
-    name: ExperimentName,
+    name: ExactExperimentName,
     color: Annotated[str, Field(description="'#rrggbb', or empty for its palette colour.")] = "",
 ) -> str:
     """The colour an experiment is drawn in, in every chart."""
@@ -1010,7 +1014,7 @@ def apply_decision_rule(
                 objective, classes, locked, max_abs_bias, support, out_of_decision)
 
 
-def revert_decision_rule(workspace_id: WorkspaceId, name: ExperimentName) -> str:
+def revert_decision_rule(workspace_id: WorkspaceId, name: ExactExperimentName) -> str:
     """Read an experiment with the scores of its results CSV again, without the decision rule
     apply_decision_rule gave it."""
     return _run(actions.revert_decision_rule, workspace_id, name)
@@ -1037,7 +1041,7 @@ def create_experiment_group(
 
 def set_experiment_group(
     workspace_id: WorkspaceId,
-    experiment: ExperimentName,
+    experiment: ExactExperimentName,
     group: Annotated[str, Field(description="An existing group's id or name; empty to take the experiment out of "
                                 "its group.")] = "",
 ) -> str:

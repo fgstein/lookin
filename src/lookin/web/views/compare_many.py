@@ -194,6 +194,10 @@ class ManyCompare:
             notes.append(status_line(
                 f"Compared on the {diff.n_common:,} crop(s) every experiment covers; {diff.n_excluded:,} covered "
                 f"by some only are left out, since counts over different row sets cannot be compared.", "warning"))
+        if diff.n_duplicates:
+            notes.append(status_line(
+                f"{diff.n_duplicates:,} row(s) repeat a uuid within an experiment: each crop counts once, with its "
+                f"first row.", "warning"))
         if self.state.use_reviewed_labels:
             notes.append(status_line("Every model is judged against the reviewed labels (the overlay is on).",
                                      "neutral"))

@@ -62,6 +62,7 @@ class MultiDiff:
     experiments: list
     n_common: int
     n_excluded: int                      # crops of some experiment but not of all
+    n_duplicates: int = 0                # rows dropped for a uuid seen twice in one experiment
     accuracy: dict = field(default_factory=dict)          # name -> accuracy on the common crops
     groups: dict = field(default_factory=dict)            # GROUPS key -> n
     # pattern, n_right, count, share -- most frequent first
@@ -104,6 +105,8 @@ def build(state, experiments: list) -> pd.DataFrame:
             raise KeyError(f"No experiment named '{name}' is loaded.")
     cols = state.dataset.columns
     joined = None
+    every: set = set()      # the uuids of any experiment: what the intersection leaves out is counted
+    n_duplicates = 0
     for i, name in enumerate(names):
         # One merged frame at a time, narrowed at once: AppState.merged()
         # caches a single experiment (see comparison.build_comparison).
@@ -113,6 +116,13 @@ def build(state, experiments: list) -> pd.DataFrame:
             part = part.rename(columns={cols.label_col: COL_TRUE})
         else:
             part = merged[[cols.uuid_col, "predicted_label", "predicted_score"]].copy()
+        every |= set(part[cols.uuid_col].astype(str))
+        # One row per crop: a uuid repeated within an experiment would
+        # otherwise multiply out in the inner joins (up to 8 of them).
+        dupes = part[cols.uuid_col].duplicated()
+        if dupes.any():
+            n_duplicates += int(dupes.sum())
+            part = part[~dupes]
         part = part.rename(columns={"predicted_label": pred_col(i), "predicted_score": score_col(i)})
         joined = part if joined is None else joined.merge(part, on=cols.uuid_col, how="inner")
     joined = joined.reset_index(drop=True)
@@ -128,6 +138,8 @@ def build(state, experiments: list) -> pd.DataFrame:
     joined[COL_AGREE] = preds.nunique(axis=1).to_numpy() == 1 if len(joined) else []
     joined[COL_MEAN_SCORE] = joined[[score_col(i) for i in range(n)]].astype(float).mean(axis=1)
     joined[COL_MAJORITY] = _plurality(joined, n)
+    joined.attrs["n_every"] = len(every)
+    joined.attrs["n_duplicates"] = n_duplicates
     return joined
 
 
@@ -153,11 +165,11 @@ def compare(state, experiments: list, joined: pd.DataFrame | None = None) -> Mul
     cols = state.dataset.columns
     n_exp = len(names)
     n = len(joined)
-    every = set()
-    for i, name in enumerate(names):
-        uuids = set(state.merged(name)[cols.uuid_col].astype(str))
-        every |= uuids
-    n_excluded = len(every) - n
+    if "n_every" in joined.attrs:
+        n_every = joined.attrs["n_every"]
+    else:
+        n_every = len(set().union(*(set(state.merged(name)[cols.uuid_col].astype(str)) for name in names)))
+    n_excluded = max(0, n_every - n)
 
     def share(count) -> float:
         return count / n if n else float("nan")
@@ -178,7 +190,7 @@ def compare(state, experiments: list, joined: pd.DataFrame | None = None) -> Mul
     patterns = patterns.sort_values(["count", "pattern"], ascending=[False, False]).reset_index(drop=True)
 
     diff = MultiDiff(experiments=names, n_common=n, n_excluded=n_excluded, accuracy=accuracy, groups=groups,
-                     patterns=patterns)
+                     patterns=patterns, n_duplicates=int(joined.attrs.get("n_duplicates", 0)))
     by_pattern = dict(zip(patterns["pattern"], patterns["count"]))
     for i, name in enumerate(names):
         diff.only_right[name] = int(by_pattern.get(diff.only_pattern(i, True), 0))

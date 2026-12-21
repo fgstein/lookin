@@ -56,7 +56,7 @@ Home page (WORKSPACE_SORTS): "opened" (most recently opened first),
 `lookin web --cache-mb` wins over it.
 
 "download_cache_gb" is how much disk the files downloaded from MLflow may
-take (core/mlflow_cache.py), in GB; absent for the default, 40 GB. Past it, the runs
+take (core/mlflow_cache.py), in GB; absent for no limit (the default). Past it, the runs
 used least recently are deleted, except those of an open workspace.
 `lookin web --download-cache-gb` wins over it.
 
@@ -551,7 +551,8 @@ class HomeConfig:
 
     @property
     def download_cache_gb(self):
-        """GB the MLflow downloads may take on disk, or None for no limit."""
+        """GB the MLflow downloads may take on disk, or None for no limit
+        (the default: deleting downloads is opt-in)."""
         return self.data.get("download_cache_gb")
 
     @_mutator

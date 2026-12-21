@@ -94,6 +94,27 @@ def clear_cache() -> None:
         _cache.clear()
 
 
+def paths_in_use() -> list:
+    """The files of the workspaces the MCP endpoint holds loaded: the
+    download cache must not delete them (core/mlflow_cache.py trim) -- the
+    embeddings and prototypes are read only when a tool asks for them.
+    Without _lock: a trim must not wait for a long tool call; a snapshot
+    taken while the cache changes is simply taken again."""
+    for _ in range(3):
+        try:
+            entries = list(_cache.values())
+            break
+        except RuntimeError:     # changed during the copy
+            continue
+    else:
+        return []
+    paths = []
+    for entry in entries:
+        for e in entry.loaded.workspace.mount.experiments:
+            paths += [e.path, e.embeddings_path, e.prototypes_path]
+    return [p for p in paths if p]
+
+
 # ---- JSON helpers ---------------------------------------------------------
 
 def _clean(value):
@@ -1948,6 +1969,9 @@ def compare_several_experiments(workspace_id: str, experiments: list | None = No
         if not experiments and len(state.experiments) > mc.MAX_EXPERIMENTS:
             out["warnings"].append(f"The workspace has {len(state.experiments)} experiments; the first "
                                    f"{mc.MAX_EXPERIMENTS} are compared. Name them with `experiments`.")
+        if diff.n_duplicates:
+            out["warnings"].append(f"{diff.n_duplicates:,} row(s) repeat a uuid already seen in the same experiment "
+                                   f"and were left out: each crop counts once, with its first row.")
         if diff.n_excluded:
             out["warnings"].append(f"{diff.n_excluded:,} crop(s) are covered by some experiments only and left "
                                    f"out: everything here is on the {diff.n_common:,} every experiment covers.")
@@ -2029,6 +2053,8 @@ def compare_candidates(workspace_id: str, baseline: str, candidates: list, where
     with _lock:
         entry = _entry(workspace_id)
         state = entry.loaded.state
+        if state.dataset is None:
+            raise ValueError("This workspace has no dataset loaded.")
         cols = state.dataset.columns
         base = _experiment_name(entry, baseline)
         cands = [n for n in dict.fromkeys(_experiment_name(entry, c) for c in candidates) if n != base]

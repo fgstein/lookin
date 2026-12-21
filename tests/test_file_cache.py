@@ -123,3 +123,30 @@ def test_the_mcp_tools_run_borrowing(monkeypatch):
     seen = []
     mcp_server._call(lambda: seen.append(fc._borrowing.get()))
     assert seen == [True] and fc._borrowing.get() is False
+
+
+def test_a_read_with_a_function_among_its_options_is_never_cached(cache, tmp_path):
+    """Every lambda is named "<lambda>": two reads selecting different
+    columns must not be taken for one another."""
+    from lookin.core.data_manager import _read_csv_with_progress
+
+    path = tmp_path / "d.csv"
+    pd.DataFrame({"uuid": ["a", "b"], "label": ["x", "y"], "colA": [1, 2], "colB": [3, 4]}).to_csv(path, index=False)
+    first = _read_csv_with_progress(str(path), None, usecols=lambda c: c in {"uuid", "colA"})
+    second = _read_csv_with_progress(str(path), None, usecols=lambda c: c in {"uuid", "colB"})
+    assert list(first.columns) == ["uuid", "colA"] and list(second.columns) == ["uuid", "colB"]
+    assert fc.options_key(usecols=lambda c: True) is None
+    assert fc.options_key(dtype={"uuid": str}) is not None      # a type is a dtype, not a function
+    assert cache.stats()["files"] == 0
+
+
+def test_two_splits_read_by_different_columns_are_not_mixed_up(cache, tmp_path):
+    from lookin.core.data_manager import read_dataset_split
+
+    path = tmp_path / "d.csv"
+    pd.DataFrame({"uuid": ["a", "b", "c"], "crop": ["a.png", "b.png", "c.png"], "label": ["x", "y", "x"],
+                  "split": ["val", "test", "val"], "fold": ["1", "1", "2"]}).to_csv(path, index=False)
+    st = AppState()
+    st.load_dataset(str(path), ColumnConfig())
+    assert sorted(read_dataset_split(st.dataset, "split", "val")["uuid"]) == ["a", "c"]
+    assert sorted(read_dataset_split(st.dataset, "fold", "1")["uuid"]) == ["a", "b"]

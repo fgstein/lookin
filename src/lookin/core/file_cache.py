@@ -100,9 +100,23 @@ def _copy(value):
     return value
 
 
-def options_key(**options) -> str:
+def _has_callable(value) -> bool:
+    if isinstance(value, dict):
+        return any(_has_callable(v) for v in value.values())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_has_callable(v) for v in value)
+    # A type (str, np.float32) is a dtype, named by its __name__ below.
+    return callable(value) and not isinstance(value, type)
+
+
+def options_key(**options) -> Optional[str]:
     """The read options as part of a key: the same file read with another
-    dtype or other missing-value rules is another frame."""
+    dtype or other missing-value rules is another frame. None when an
+    option is a function (`usecols=lambda c: ...`): what a function selects
+    cannot be told from its name -- every lambda is "<lambda>" -- so such a
+    read is never cached rather than mistaken for another."""
+    if _has_callable(options):
+        return None
     return json.dumps(options, sort_keys=True, default=lambda o: getattr(o, "__name__", None) or repr(o))
 
 
@@ -165,13 +179,14 @@ class FileCache:
 
     # ---- reading through it -----------------------------------------------
 
-    def load(self, path: str, kind: str, options: str, loader: Callable[[], object],
+    def load(self, path: str, kind: str, options: Optional[str], loader: Callable[[], object],
              on_hit: Optional[Callable[[object], None]] = None):
         """`loader()`'s result for this file as it is now: from memory when
         the same file, unchanged, was read with the same options before.
         `on_hit(value)` runs on a hit (e.g. to report the progress a read
-        would have reported)."""
-        if self.budget <= 0:
+        would have reported). `options` None (see options_key): read
+        from disk, never kept."""
+        if self.budget <= 0 or options is None:
             return loader()
         try:
             st = os.stat(path)

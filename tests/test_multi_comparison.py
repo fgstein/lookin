@@ -113,3 +113,14 @@ def test_against_a_baseline_on_shared_draws(state):
     assert set(out["best_share"]) == {"A", "B", "C"} and sum(out["best_share"].values()) == pytest.approx(1.0)
     with pytest.raises(ValueError, match="not among"):
         mc.against_baseline(joined, ["A", "B", "C"], "Z")
+
+
+def test_a_uuid_repeated_in_an_experiment_counts_once(state, tmp_path):
+    """Without this, a repeated uuid multiplies out across the inner joins."""
+    _write_results(tmp_path / "d.csv", list("abcdefgaa"), ["cat", "dog", "cat", "dog", "bird", "cat", "cat",
+                                                           "dog", "dog"])
+    state.add_experiment(str(tmp_path / "d.csv"), "D")
+    joined = mc.build(state, ["A", "D"])
+    assert sorted(joined["uuid"]) == list("abcdefg")
+    diff = mc.compare(state, ["A", "D"], joined=joined)
+    assert diff.n_common == 7 and diff.n_excluded == 0 and diff.n_duplicates >= 2

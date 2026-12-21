@@ -157,3 +157,13 @@ def test_home_sorts_groups_by_creation_activity_or_name():
     assert ids(order_groups(board, hc.GROUP_SORT_ACTIVITY, opened.get)) == ["g4", "g2", "g1", "g3"]
     by_dataset = [("d:x", "x.csv", "", [b], 1, False), ("d:y", "y.csv", "", [a, c], 2, False)]
     assert ids(order_groups(by_dataset, hc.GROUP_SORT_CREATED, opened.get)) == ["d:y", "d:x"]
+
+
+def test_a_run_that_could_not_be_fetched_is_tried_again_later(monkeypatch):
+    server = hv.ServerState(uri=URI, name="lab")
+    assert server.needs_run("r9")
+    server.run_errors["r9"], server.run_error_at["r9"] = "server down", 1000.0
+    monkeypatch.setattr(hv.time, "monotonic", lambda: 1000.0 + 1)
+    assert not server.needs_run("r9")          # the failure just reported: no loop
+    monkeypatch.setattr(hv.time, "monotonic", lambda: 1000.0 + hv.RUN_RETRY_S + 1)
+    assert server.needs_run("r9")              # later: tried again
