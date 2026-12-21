@@ -397,7 +397,7 @@ def _render_top(session) -> str:
                  f'{h.e(busy[-1])}{f" (+{len(busy) - 1})" if len(busy) > 1 else ""}</span>') if busy else ""
     if session.mode == "home":
         return (f'{_brand()}<div class="top-search">{session.view("home").search_box()}</div>'
-                f'<div class="top-r">{busy_html}{theme_button()}'
+                f'<div class="top-r">{busy_html}{session.view("home").cache_chip()}{theme_button()}'
                 f'{h.button("Datasets", act_attr=h.act("app", "datasets"), icon_name="table", small=True)}'
                 f'{h.button("Manual", act_attr=h.act("app", "manual", page=""), icon_name="book", small=True)}'
                 f'{h.button("New workspace", act_attr=h.act("home", "new_workspace"), kind="primary", small=True)}</div>')

@@ -45,6 +45,18 @@ def main(argv: list[str] | None = None) -> None:
              "Home page's setting; its token, if it has one, goes in $LOOKIN_TRAINHUB_TOKEN.",
     )
     web_parser.add_argument(
+        "--cache-mb", type=int, default=None, metavar="MB",
+        help="Memory the files read last may keep, so that going back to a workspace does not read its CSVs "
+             "again (0: none). Wins over the Home page's setting; default 10240 MB (10 GB) or a quarter of the "
+             "machine's memory, whichever is less.",
+    )
+    web_parser.add_argument(
+        "--download-cache-gb", type=float, default=None, metavar="GB",
+        help="Disk the files downloaded from MLflow may take: past it, the runs used least recently are "
+             "deleted (never those of an open workspace) and downloaded again when needed. Wins over the "
+             "Home page's setting; default 40 GB.",
+    )
+    web_parser.add_argument(
         "--no-mcp", action="store_false", dest="mcp",
         help="Do not serve the MCP endpoint for AI agents (served at /mcp on the same port by default).",
     )
@@ -103,7 +115,8 @@ def main(argv: list[str] | None = None) -> None:
         from lookin.web.server import run_web  # deferred: keep `lookin --help` fast and dependency-light
         run_web(host=args.host, port=args.port, dataset=args.dataset, experiments=experiments,
                 library_dir=args.library, enable_mcp=args.mcp, mcp_read_only=args.mcp_read_only,
-                public_url=args.public_url, trainhub_url=args.trainhub_url)
+                public_url=args.public_url, trainhub_url=args.trainhub_url, cache_mb=args.cache_mb,
+                download_cache_gb=args.download_cache_gb)
     else:
         parser.print_help()
 

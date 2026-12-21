@@ -129,3 +129,20 @@ def test_the_metrics_tab_draws_the_uncertainty_section(tmp_path):
         html = render.render_view(s, "metrics")
     assert "Uncertainty" in html and "Classes that make it noisy" in html and "failed to render" not in html
     _act(s, lambda: view.on_unc(op="crops"))
+
+
+def test_several_candidates_share_their_draws():
+    df = _merged(600)
+    base = df["predicted_label"].to_numpy()
+    wrong = np.flatnonzero(~df["correct"].to_numpy())
+    better = df["predicted_label"].copy()
+    better.iloc[wrong[:30]] = df["label"].iloc[wrong[:30]]
+    out = un.multi_paired_bootstrap(df["label"].to_numpy(), base, {"better": better.to_numpy(), "same": base.copy()},
+                                    LABELS, resamples=100)
+    # one candidate alone gives exactly what paired_bootstrap gives
+    alone = un.paired_bootstrap(df["label"].to_numpy(), base, better.to_numpy(), LABELS, resamples=100)
+    assert out["candidates"]["better"][un.M_ACCURACY] == alone[un.M_ACCURACY]
+    same = out["candidates"]["same"][un.M_ACCURACY]
+    assert same["value"] == 0 and same["low"] == 0 and same["high"] == 0     # the same draws for everyone
+    assert sum(out["best_share"].values()) == pytest.approx(1.0)
+    assert out["best_share"]["better"] > 0.9 and out["resamples"] == 100

@@ -151,6 +151,23 @@ def _read_csv_with_progress(path: str, progress_cb: Optional[ProgressCallback] =
 
 def _read_csv_chunks(path: str, progress_cb: Optional[ProgressCallback] = None,
                      dtype: Optional[dict] = None, **read_kwargs) -> pd.DataFrame:
+    """The CSV as a frame -- from the file cache (core/file_cache.py) when
+    this file, unchanged, was read with the same options before."""
+    from lookin.core import mlflow_cache
+    from lookin.core.file_cache import FileCache, options_key
+
+    mlflow_cache.mark_used(path)
+
+    def on_hit(df):
+        if progress_cb is not None:
+            progress_cb(len(df), max(len(df), 1))
+
+    return FileCache.get().load(path, "csv", options_key(dtype=dtype, **read_kwargs),
+                                lambda: _read_csv_uncached(path, progress_cb, dtype, **read_kwargs), on_hit)
+
+
+def _read_csv_uncached(path: str, progress_cb: Optional[ProgressCallback] = None,
+                       dtype: Optional[dict] = None, **read_kwargs) -> pd.DataFrame:
     _log(f"reading {path} ...")
     t0 = time.monotonic()
     if progress_cb is None:
@@ -286,6 +303,16 @@ def argmax_ignoring_nan(scores: np.ndarray, block: int = 8192) -> tuple:
 
 
 def _load_npz_no_pickle(path: str) -> dict:
+    """Every array of an .npz -- from the file cache (core/file_cache.py)
+    when this file, unchanged, was read before. See _read_npz for the rest."""
+    from lookin.core import mlflow_cache
+    from lookin.core.file_cache import FileCache
+
+    mlflow_cache.mark_used(path)
+    return FileCache.get().load(path, "npz", "", lambda: _read_npz(path))
+
+
+def _read_npz(path: str) -> dict:
     """Read an .npz into a plain {name: array} dict, refusing pickle.
 
     Refusing pickle is deliberate: these sidecars are exactly the kind of

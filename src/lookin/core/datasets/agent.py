@@ -21,7 +21,7 @@ from lookin.core.datasets.index import DatasetIndex
 
 # Parts of get_dataset_stats. The instance ones do not depend on a mapping;
 # the mapping ones are given for each mapping asked for.
-INSTANCE_SECTIONS = ("sources", "splits", "columns", "quality")
+INSTANCE_SECTIONS = ("sources", "splits", "source_by_split", "columns", "quality", "leakage")
 MAPPING_SECTIONS = ("classes", "class_by_source", "class_by_split")
 SECTIONS = MAPPING_SECTIONS + INSTANCE_SECTIONS
 DEFAULT_SECTIONS = ("classes", "sources", "splits", "quality")
@@ -29,7 +29,7 @@ MAX_CROSS_ROWS = 50
 MAX_ROWS = 50
 
 __all__ = ["list_datasets", "get_dataset", "get_dataset_stats", "compare_datasets", "find_dataset_issues",
-           "get_dataset_rows", "SECTIONS", "DEFAULT_TOP", "MAX_TOP"]
+           "get_dataset_rows", "check_split_leakage", "SECTIONS", "DEFAULT_TOP", "MAX_TOP"]
 
 
 def _index() -> DatasetIndex:
@@ -41,6 +41,8 @@ def _index() -> DatasetIndex:
 def _resolve(key: str):
     index = _index()
     f = index.find(key)
+    if f is not None:
+        f = index.refresh_file(f.path) or f
     if f is None:
         same = index.ambiguous(key)
         if len(same) > 1:
@@ -49,6 +51,53 @@ def _resolve(key: str):
         folders = ", ".join(index.config.folders) or "none configured"
         raise ValueError(f"No dataset '{key}' in the shared folders ({folders}). Call list_datasets.")
     return index, f
+
+
+def _iso_ns(mtime_ns) -> str | None:
+    from datetime import datetime, timezone
+
+    if not mtime_ns:
+        return None
+    return datetime.fromtimestamp(int(mtime_ns) / 1e9, tz=timezone.utc).isoformat(timespec="seconds")
+
+
+def _provenance(index: DatasetIndex, f, p: dict | None) -> dict:
+    """Which file, as it is on disk, the answer was computed from: enough
+    for whoever kept an earlier answer to tell it no longer holds."""
+    out = {"path": f.path, "modified": _iso_ns(f.mtime_ns), "size_bytes": f.size,
+           "content_hash": (p or {}).get("hash") or index.hash_of(f.path) or None,
+           "rows": (p or {}).get("rows")}
+    if index.fingerprints.get(f.path) and not index.hash_of(f.path):
+        # Read before, and changed since: its numbers are those of the old
+        # contents until get_dataset_stats reads it again.
+        out["changed_since_last_read"] = True
+    before = index.previous_of(f.path)
+    if before:
+        out["previous_version"] = {"content_hash": before.get("hash"), "modified": _iso_ns(before.get("mtime_ns")),
+                                   "rows": before.get("rows")}
+    return out
+
+
+# A rewrite is reported as a warning this long after it happened; past it,
+# it stays in "previous_version" only.
+RECENT_CHANGE_DAYS = 7
+
+
+def _change_warning(prov: dict) -> list:
+    from datetime import datetime, timedelta, timezone
+
+    if prov.get("changed_since_last_read"):
+        return [f"{prov['path']} was modified on {prov['modified']}, after Lookin last read it: statistics "
+                f"cached for it describe the earlier contents until they are computed again (get_dataset_stats)."]
+    before = prov.get("previous_version")
+    if not before or not prov.get("modified"):
+        return []
+    if datetime.now(timezone.utc) - datetime.fromisoformat(prov["modified"]) > timedelta(days=RECENT_CHANGE_DAYS):
+        return []
+    rows = (f": {before['rows']:,} rows then, {prov['rows']:,} now" if before.get("rows") is not None
+            and prov.get("rows") is not None else "")
+    return [f"{prov['path']} was rewritten on {prov['modified']} (Lookin had read it before, modified "
+            f"{before['modified']}){rows}. Conclusions drawn from the earlier version may no longer hold."]
 
 
 def _run_info(link: mlflow_link.Link) -> dict | None:
@@ -71,13 +120,30 @@ def _warnings(p: dict) -> list:
             for i in prof.all_issues(p) if i["severity"] != prof.SEVERITY_INFO]
 
 
-def list_datasets() -> dict:
+LIST_DEFAULT_LIMIT = 50
+
+
+def list_datasets(contains: str = "", group: str = "", health: str = "", limit: int = LIST_DEFAULT_LIMIT,
+                  offset: int = 0) -> dict:
     index = _index()
     out = []
-    for f in index.files:
+    files = index.files
+    if contains:
+        files = [f for f in files if contains.lower() in f.relative().lower()]
+    if group:
+        files = [f for f in files if f.group() == group or f.group().startswith(group.rstrip("/") + "/")]
+    matching = 0
+    offset = max(0, int(offset or 0))
+    limit = max(1, min(int(limit or LIST_DEFAULT_LIMIT), 500))
+    for f in files:
         p = index.profile_of(f.path)
+        if health and (p is None or prof.health(p) != health):
+            continue
+        matching += 1
+        if matching <= offset or len(out) >= limit:
+            continue
         link = index.link(f.path)
-        entry = {"name": f.name, "path": f.relative(), "group": f.group(),
+        entry = {"name": f.name, "path": f.relative(), "group": f.group(), "modified": _iso_ns(f.mtime_ns),
                  "derived_from": index.by_path[f.parent].relative() if f.parent else None, "size_bytes": f.size,
                  "mlflow": link.status or None, "mlflow_run": link.run.label() if link.run else None,
                  "open_url": links.dataset_link(f.path)}
@@ -87,8 +153,11 @@ def list_datasets() -> dict:
         else:
             entry["stats"] = "not computed yet (get_dataset_stats computes them)"
         out.append(entry)
+    groups = sorted({f.group() for f in index.files})
     return _clean({"folders": index.config.folders, "label_columns": index.config.columns.get(dcfg.ROLE_MAPPINGS),
-                   "count": len(out), "datasets": out})
+                   "total": len(index.files), "matching": matching, "count": len(out), "offset": offset,
+                   "next_offset": offset + len(out) if offset + len(out) < matching else None,
+                   "groups": groups if not (contains or group) else None, "datasets": out})
 
 
 def get_dataset(dataset: str) -> dict:
@@ -106,6 +175,8 @@ def get_dataset(dataset: str) -> dict:
         "used_by_workspaces": _used_by(f.path),
         "open_url": links.dataset_link(f.path),
     }
+    out["file"] = prov = _provenance(index, f, p)
+    out["warnings"] = _change_warning(prov)
     if p is not None:
         out.update(rows=p["rows"], columns=p["columns"], roles=p["roles"], mappings=list(p["mappings"]),
                    health=prof.health(p))
@@ -140,9 +211,11 @@ def get_dataset_stats(dataset: str, mapping: str | None = None, sections: list |
     wanted = [s for s in (sections or DEFAULT_SECTIONS) if s in SECTIONS]
     roles = p["roles"]
     out = {"name": f.name, "rows": p["rows"],
-           "roles": {k: roles[k] for k in (*dcfg.SINGLE_ROLES, dcfg.ROLE_MAPPINGS)},
+           "roles": {k: roles.get(k) for k in (*dcfg.SINGLE_ROLES, dcfg.ROLE_MAPPINGS, dcfg.ROLE_GROUPS)},
            "configured_columns_missing": roles.get("missing", []),
-           "health": prof.health(p), "warnings": _warnings(p), "open_url": links.dataset_link(f.path)}
+           "health": prof.health(p), "open_url": links.dataset_link(f.path)}
+    out["file"] = prov = _provenance(index, f, p)
+    out["warnings"] = _change_warning(prov) + _warnings(p)
     if mapping is not None and mapping not in p["mappings"]:
         raise ValueError(f"'{f.name}' has no mapping '{mapping}'; it has: "
                          + (", ".join(p["mappings"]) or "none") + ".")
@@ -152,6 +225,10 @@ def get_dataset_stats(dataset: str, mapping: str | None = None, sections: list |
     for key in ("sources", "splits"):
         if key in wanted and p.get(key):
             out[key] = {"count": p[key]["n"], "missing": p[key]["missing"], "values": p[key]["counts"][:top]}
+    if "source_by_split" in wanted and p.get("source_by_split"):
+        out["source_by_split"] = _cross(p["source_by_split"], top)
+    if "leakage" in wanted and p.get("leakage") is not None:
+        out["leakage"] = p["leakage"]
     if "columns" in wanted:
         cols = []
         for c in p.get("column_profiles", []):
@@ -174,12 +251,15 @@ def _share_changes(d: dict, top: int) -> dict:
                                        "share_a": r["share_a"], "share_b": r["share_b"]} for r in rows]}
 
 
-def compare_datasets(dataset_a: str, dataset_b: str, top: int = DEFAULT_TOP) -> dict:
+def compare_datasets(dataset_a: str, dataset_b: str, top: int = DEFAULT_TOP, split: str = "") -> dict:
     index, a = _resolve(dataset_a)
     _, b = _resolve(dataset_b)
     top = _top(top)
-    result = index.compare(a.path, b.path)
-    out = {"a": a.relative(), "b": b.relative(), "rows_a": result["rows_a"], "rows_b": result["rows_b"],
+    result = index.compare(a.path, b.path, split=split)
+    prov_a = _provenance(index, a, index.profile_of(a.path))
+    prov_b = _provenance(index, b, index.profile_of(b.path))
+    out = {"a": a.relative(), "b": b.relative(), "file_a": prov_a, "file_b": prov_b,
+           "warnings": _change_warning(prov_a) + _change_warning(prov_b), "rows_a": result["rows_a"], "rows_b": result["rows_b"],
            "same_content": result["same_content"], "open_url": links.dataset_link(a.path, b.path),
            "mappings_only_in_a": result["mappings_only_a"], "mappings_only_in_b": result["mappings_only_b"]}
     for key in ("sources", "splits"):
@@ -194,6 +274,10 @@ def compare_datasets(dataset_a: str, dataset_b: str, top: int = DEFAULT_TOP) -> 
                                                           for x, y, n in m["top_changes"][:top]]
         ov.pop("mappings", None)
         out["rows_by_id"] = ov
+    if split:
+        out["split"] = split
+        out["note"] = (f"Rows of split {split!r} only, in both files. The rows shared by id and their label changes "
+                       f"are not compared in this mode: call without split for them.")
     return _clean(out)
 
 
@@ -203,7 +287,9 @@ def find_dataset_issues(dataset: str | None = None) -> dict:
     if dataset:
         _, f = _resolve(dataset)
         p = index.compute(f.path)
-        return _clean({"name": f.name, "health": prof.health(p), "issues": prof.all_issues(p)})
+        prov = _provenance(index, f, p)
+        return _clean({"name": f.name, "file": prov, "warnings": _change_warning(prov),
+                       "health": prof.health(p), "issues": prof.all_issues(p)})
     out, pending = [], []
     for f in index.files:
         p = index.profile_of(f.path)
@@ -217,6 +303,35 @@ def find_dataset_issues(dataset: str | None = None) -> dict:
     out.sort(key=lambda d: order.get(d["health"], 3))
     return _clean({"datasets_with_issues": out, "not_computed_yet": pending,
                    "warnings": [f"{len(pending)} datasets have no stats yet; name one to compute it."] if pending else []})
+
+
+def check_split_leakage(dataset: str, group_columns: list | None = None, examples: int = 5) -> dict:
+    """Values of group columns (an image id, a sequence id) whose rows sit in
+    more than one split."""
+    import pandas as pd
+
+    from lookin.core.datasets.leakage import split_leakage
+
+    index, f = _resolve(dataset)
+    p = index.compute(f.path)
+    roles = p["roles"]
+    split = roles[dcfg.ROLE_SPLIT]
+    if not split:
+        raise ValueError(f"'{f.name}' has no split column (the settings name '"
+                         f"{index.columns_for(f.path).get(dcfg.ROLE_SPLIT)}'): there is nothing to leak across.")
+    cols = list(dict.fromkeys(group_columns or roles.get(dcfg.ROLE_GROUPS) or []))
+    if not cols:
+        raise ValueError("Name the group columns (e.g. the column of the source image, or of a sequence): none is "
+                         "set in the Datasets settings. Columns of this file: " + ", ".join(p["columns"]) + ".")
+    unknown = [c for c in cols if c not in p["columns"]]
+    if unknown:
+        raise ValueError(f"No column {', '.join(map(repr, unknown))} in '{f.name}'. Columns: " + ", ".join(p["columns"]) + ".")
+    frame = pd.read_csv(f.path, usecols=[split, *cols], dtype=str, keep_default_na=False, na_values=[""])
+    leaks = split_leakage(frame, split, cols, examples=max(1, min(int(examples or 5), MAX_ROWS)))
+    prov = _provenance(index, f, p)
+    return _clean({"name": f.name, "file": prov, "warnings": _change_warning(prov), "split_column": split,
+                   "leaks_found": any(x["groups_across_splits"] for x in leaks), "columns": leaks,
+                   "open_url": links.dataset_link(f.path)})
 
 
 def get_dataset_rows(dataset: str, label: str | None = None, mapping: str | None = None,
@@ -244,5 +359,6 @@ def get_dataset_rows(dataset: str, label: str | None = None, mapping: str | None
             raise ValueError(f"This dataset has no {what} column.")
         mask &= df[col] == str(value)
     picked = df[mask]
-    return _clean({"name": f.name, "matching": int(len(picked)), "shown": int(min(limit, len(picked))),
+    prov = _provenance(index, f, p)
+    return _clean({"name": f.name, "file": prov, "warnings": _change_warning(prov), "matching": int(len(picked)), "shown": int(min(limit, len(picked))),
                    "rows": picked.head(limit).fillna("").to_dict(orient="records")})

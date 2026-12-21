@@ -533,7 +533,12 @@
     if (!el || el.disabled) return;
     if (el.tagName === "A" && !el.getAttribute("href")) ev.preventDefault();
     if (el.tagName === "INPUT" && (el.type === "checkbox" || el.type === "radio")) return;
-    ev.preventDefault();
+    // A link that opens a tab (a dialog's "Open") is followed, and its
+    // action (closing the dialog) runs as well: the browser only opens a tab
+    // in answer to the click itself, so it cannot wait for the server.
+    const opensTab = el.tagName === "A" && el.getAttribute("target") === "_blank"
+      && (el.getAttribute("href") || "#") !== "#";
+    if (!opensTab) ev.preventDefault();
     const extra = {};
     if (ev.shiftKey) extra.shift = true;
     if (ev.ctrlKey || ev.metaKey) extra.ctrl = true;

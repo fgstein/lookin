@@ -104,3 +104,27 @@ def _stop_web_jobs():
         deadline = time.monotonic() + 60
         while any(job.busy for job in jobs) and time.monotonic() < deadline:
             time.sleep(0.05)
+
+
+@pytest.fixture(autouse=True)
+def _empty_file_cache():
+    """Every test starts with an empty file cache (core/file_cache.py), so a
+    frame read by one test is never what another one sees."""
+    from lookin.core.file_cache import FileCache
+
+    FileCache.get().clear()
+    yield
+    FileCache.get().clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_download_limit():
+    """No test inherits another's download cache limit or open-workspace
+    provider (core/mlflow_cache.py keeps them for the process)."""
+    from lookin.core import mlflow_cache
+
+    def reset():
+        mlflow_cache._limit_gb, mlflow_cache._limit_forced, mlflow_cache._in_use = None, False, None
+    reset()
+    yield
+    reset()

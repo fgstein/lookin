@@ -562,6 +562,10 @@ class SessionStore:
         with self._lock:
             return len(self._sessions)
 
+    def sessions(self) -> list:
+        with self._lock:
+            return list(self._sessions.values())
+
     def _reaper(self) -> None:
         while True:
             time.sleep(REAP_EVERY_S)

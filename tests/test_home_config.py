@@ -120,3 +120,47 @@ def test_parallel_requests_is_a_bounded_setting(path):
     assert hc.HomeConfig(path).parallel_requests == hc.MAX_PARALLEL_REQUESTS
     path.write_text(json.dumps({"parallel_requests": "x"}))
     assert hc.HomeConfig(path).parallel_requests == hc.DEFAULT_PARALLEL_REQUESTS
+
+
+def test_workspace_sort_is_kept_and_checked(path):
+    cfg = hc.HomeConfig(path)
+    assert cfg.workspace_sort == hc.SORT_OPENED
+    cfg.set_workspace_sort(hc.SORT_CREATED)
+    cfg.set_workspace_sort("nonsense")
+    assert hc.HomeConfig(path).workspace_sort == hc.SORT_CREATED
+
+
+def test_run_selections_are_saved_renamed_and_deleted(path):
+    cfg = hc.HomeConfig(path)
+    runs = [{"uri": "http://a:5000/", "run_id": "r1", "csv": "", "name": "ref A"},
+            {"uri": "http://a:5000", "run_id": "r2", "csv": "out/test.csv"},
+            {"uri": "http://a:5000", "run_id": "r1", "csv": ""},          # duplicate: dropped
+            {"uri": "http://a:5000", "run_id": ""}]                       # no id: dropped
+    assert cfg.save_selection(" Refs ", runs)
+    again = hc.HomeConfig(path)
+    sel = again.selection("Refs")
+    assert [(r["uri"], r["run_id"], r["csv"]) for r in sel["runs"]] == [
+        ("http://a:5000", "r1", ""), ("http://a:5000", "r2", "out/test.csv")]
+    assert not again.save_selection("", runs) and not again.save_selection("empty", [])
+    assert again.save_selection("Other", runs[:1])
+    assert not again.rename_selection("Refs", "Other")       # name taken
+    assert again.rename_selection("Refs", "References")
+    assert again.delete_selection("Other") and not again.delete_selection("Other")
+    assert [s["name"] for s in hc.HomeConfig(path).selections] == ["References"]
+
+
+def test_the_file_cache_budget_is_a_setting(path):
+    cfg = hc.HomeConfig(path)
+    assert cfg.file_cache_mb is None
+    cfg.set_file_cache_mb(512)
+    assert hc.HomeConfig(path).file_cache_mb == 512
+    cfg.set_file_cache_mb(None)
+    assert hc.HomeConfig(path).file_cache_mb is None
+
+
+def test_group_sort_is_kept_and_checked(path):
+    cfg = hc.HomeConfig(path)
+    assert cfg.group_sort == hc.GROUP_SORT_CREATED
+    cfg.set_group_sort(hc.GROUP_SORT_ACTIVITY)
+    cfg.set_group_sort("nonsense")
+    assert hc.HomeConfig(path).group_sort == hc.GROUP_SORT_ACTIVITY

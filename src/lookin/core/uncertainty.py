@@ -507,16 +507,31 @@ def paired_bootstrap(t: np.ndarray, p_a: np.ndarray, p_b: np.ndarray, labels: li
     together cancels. metric -> {value, low, high, se, p_not_positive}:
     the last is the share of resamples where the candidate is not better
     (a one-sided bootstrap p-value)."""
+    return multi_paired_bootstrap(t, p_a, {"b": p_b}, labels, resamples, level, seed, clusters)["candidates"]["b"]
+
+
+def multi_paired_bootstrap(t: np.ndarray, p_base: np.ndarray, p_candidates: dict, labels: list,
+                           resamples: int = DEFAULT_RESAMPLES, level: float = DEFAULT_LEVEL,
+                           seed: int = DEFAULT_SEED, clusters=None, best_metric: str = M_MACRO_F1) -> dict:
+    """paired_bootstrap for several candidates against one baseline, every
+    model scored on the *same* resampled rows each time: the intervals of
+    the candidates are then comparable with each other, which separate
+    bootstraps (each with its own draws) are not. Returns {"candidates":
+    {name: {metric: {...}}} as paired_bootstrap, "best_share": {"baseline"
+    and each name: share of resamples where it has the highest
+    `best_metric` (ties shared)}, "resamples"}."""
     index = {l: i for i, l in enumerate(labels)}
-    a = Problem(list(labels), _codes(t, index), _codes(p_a, index))
-    b = Problem(list(labels), a.t, _codes(p_b, index))
-    n = a.n
+    base = Problem(list(labels), _codes(t, index), _codes(p_base, index))
+    cands = {name: Problem(list(labels), base.t, _codes(p, index)) for name, p in p_candidates.items()}
+    n = base.n
     resamples = int(max(MIN_RESAMPLES, min(MAX_RESAMPLES, resamples)))
-    point_a, point_b = from_counts(counts(a)), from_counts(counts(b))
+    point_base = from_counts(counts(base))
+    points = {name: from_counts(counts(c)) for name, c in cands.items()}
     rng = np.random.default_rng(seed)
     cluster = _cluster_codes(clusters) if clusters is not None else None
     n_clusters = int(cluster.max()) + 1 if cluster is not None and len(cluster) else 0
-    draws = {m: np.full(resamples, np.nan) for m in COUNT_METRICS}
+    draws = {name: {m: np.full(resamples, np.nan) for m in COUNT_METRICS} for name in cands}
+    wins = {key: 0.0 for key in ["baseline", *cands]}
     for r in range(resamples):
         if n == 0:
             break
@@ -524,13 +539,27 @@ def paired_bootstrap(t: np.ndarray, p_a: np.ndarray, p_b: np.ndarray, labels: li
             w = np.bincount(rng.integers(0, n, n), minlength=n).astype(np.float64)
         else:
             w = np.bincount(rng.integers(0, n_clusters, n_clusters), minlength=n_clusters)[cluster].astype(np.float64)
-        va, vb = from_counts(counts(a, w)), from_counts(counts(b, w))
-        for m in COUNT_METRICS:
-            draws[m][r] = vb[m] - va[m]
+        vb = from_counts(counts(base, w))
+        scores = {"baseline": vb[best_metric]}
+        for name, c in cands.items():
+            vc = from_counts(counts(c, w))
+            scores[name] = vc[best_metric]
+            for m in COUNT_METRICS:
+                draws[name][m][r] = vc[m] - vb[m]
+        finite = {k: v for k, v in scores.items() if v == v}
+        if finite:
+            top = max(finite.values())
+            winners = [k for k, v in finite.items() if v == top]
+            for k in winners:
+                wins[k] += 1.0 / len(winners)
     out = {}
-    for m in COUNT_METRICS:
-        iv = _interval(point_b[m] - point_a[m], draws[m], level)
-        finite = draws[m][np.isfinite(draws[m])]
-        out[m] = {**iv.as_dict(), "baseline": point_a[m], "candidate": point_b[m],
-                  "p_not_positive": float((finite <= 0).mean()) if len(finite) else float("nan")}
-    return out
+    for name in cands:
+        out[name] = {}
+        for m in COUNT_METRICS:
+            iv = _interval(points[name][m] - point_base[m], draws[name][m], level)
+            finite = draws[name][m][np.isfinite(draws[name][m])]
+            out[name][m] = {**iv.as_dict(), "baseline": point_base[m], "candidate": points[name][m],
+                            "p_not_positive": float((finite <= 0).mean()) if len(finite) else float("nan")}
+    done = resamples if n else 0
+    return {"candidates": out, "best_share": {k: (v / done if done else float("nan")) for k, v in wins.items()},
+            "best_metric": best_metric, "resamples": done}

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 import time
 import traceback
@@ -184,6 +185,27 @@ class DatasetIndex:
         rec = self._record(path)
         return rec["hash"] if rec else ""
 
+    def previous_of(self, path: str) -> Optional[dict]:
+        """What the file was the last time Lookin read it with other
+        contents ({"hash", "mtime_ns", "rows", "size"}), or None when it has
+        not changed since Lookin first read it."""
+        rec = self.fingerprints.get(path) or {}
+        return rec.get("previous")
+
+    def refresh_file(self, path: str) -> Optional[catalog.DatasetFile]:
+        """The file as it is on disk now: the scan is redone when its size or
+        modification time no longer match the last scan -- a file rewritten
+        a few seconds ago must not be answered for as it was."""
+        f = self.by_path.get(path)
+        try:
+            st = os.stat(path)
+        except OSError:
+            return f
+        if f is None or st.st_size != f.size or st.st_mtime_ns != f.mtime_ns:
+            self.rescan()
+            f = self.by_path.get(path)
+        return f
+
     # ---- profiles ---------------------------------------------------------
 
     def _profile_file(self, key: str) -> Path:
@@ -245,7 +267,15 @@ class DatasetIndex:
             self._remember(key, p)
             if f is not None:
                 with self.lock:
-                    self.fingerprints[path] = {"size": f.size, "mtime_ns": f.mtime_ns, "hash": p["hash"]}
+                    before = self.fingerprints.get(path) or {}
+                    rec = {"size": f.size, "mtime_ns": f.mtime_ns, "hash": p["hash"], "rows": p.get("rows")}
+                    if before.get("hash") and before["hash"] != p["hash"]:
+                        # Rewritten since Lookin last read it: kept, so that
+                        # every answer about it can say so (see previous_of).
+                        rec["previous"] = {k: before.get(k) for k in ("hash", "mtime_ns", "rows", "size")}
+                    elif before.get("previous"):
+                        rec["previous"] = before["previous"]
+                    self.fingerprints[path] = rec
                 self._save_fingerprints()
             return p
 
@@ -385,6 +415,8 @@ class DatasetIndex:
 
     # ---- comparison ---------------------------------------------------------
 
-    def compare(self, a: str, b: str) -> dict:
+    def compare(self, a: str, b: str, split: str = "") -> dict:
         pa, pb = self.compute(a), self.compute(b)
+        if split:
+            return cmp.compare_split(pa, pb, split)
         return cmp.compare(a, pa, b, pb)

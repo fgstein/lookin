@@ -66,6 +66,7 @@ class DatasetsView(View):
         super().__init__(session)
         self.selected = ""
         self.compare_with = ""
+        self.compare_split = ""        # "" = every row; else one split's rows only
         self.query = ""
         self.sort = "name"
         self.group_by = "folder"
@@ -241,6 +242,8 @@ class DatasetsView(View):
             r = p["roles"]
             bits = [f"{label.split()[0].lower()} <b class=mono>{h.e(r[key])}</b>" for key, label in ROLE_LABELS if r.get(key)]
             bits.append("mappings " + (", ".join(f"<b class=mono>{h.e(m)}</b>" for m in r[dcfg.ROLE_MAPPINGS]) or "none"))
+            if r.get(dcfg.ROLE_GROUPS):
+                bits.append("groups " + ", ".join(f"<b class=mono>{h.e(g)}</b>" for g in r[dcfg.ROLE_GROUPS]))
             text = " · ".join(bits)
             if r.get("missing"):
                 text += (f' <span class="muted small">-- not in this file: '
@@ -357,6 +360,9 @@ class DatasetsView(View):
                 parts.append(self._values_card("Sources", p["sources"], p["roles"][dcfg.ROLE_SOURCE], "dataset-groups"))
             if p.get("splits"):
                 parts.append(self._values_card("Splits", p["splits"], p["roles"][dcfg.ROLE_SPLIT], "dataset-groups"))
+            if p.get("source_by_split"):
+                parts.append(self._cross_card("Sources by split", p["source_by_split"], "source_by_split",
+                                              p["roles"][dcfg.ROLE_SPLIT], corner="source"))
             if not p.get("sources") and not p.get("splits"):
                 parts.append(h.section("Sources and splits", h.empty(
                     "This file has neither the source nor the split column of the settings."), manual="dataset-groups"))
@@ -406,11 +412,11 @@ class DatasetsView(View):
                         more_attr=self.a("show_all", card=key))
         return h.section(title, bars, manual=manual, sub=f"column {column} · {summary['n']:,} values")
 
-    def _cross_card(self, title, table, key, column) -> str:
+    def _cross_card(self, title, table, key, column, corner: str = "class") -> str:
         body = mc.share_table(table["rows"], table["cols"], table["counts"],
                               row_limit=0 if key in self.show_all else CROSS_ROWS,
-                              more_attr=self.a("show_all", card=key), corner="class")
-        return h.section(title, body, manual="dataset-groups", sub=f"share of each class's rows, by {column}")
+                              more_attr=self.a("show_all", card=key), corner=corner)
+        return h.section(title, body, manual="dataset-groups", sub=f"share of each {corner}'s rows, by {column}")
 
     def _issues_card(self, issues, p, title) -> str:
         if not issues:
@@ -481,13 +487,26 @@ class DatasetsView(View):
                           manual="dataset-comparison", right=right)
         if pa is None or pb is None:
             return title + h.section("Reading", h.spinner("Reading " + " and ".join(x.name for x, px in ((a, pa), (b, pb)) if px is None)))
-        d = dcmp.compare(a.path, pa, b.path, pb, rows=False)
+        splits_a = [v for v, _ in (pa.get("splits") or {}).get("counts", [])]
+        splits_b = {v for v, _ in (pb.get("splits") or {}).get("counts", [])}
+        common_splits = [v for v in splits_a if v in splits_b]
+        if self.compare_split not in common_splits:
+            self.compare_split = ""
+        if common_splits:
+            options = [("", "Every row")] + [(v, f"Split {v} only") for v in common_splits]
+            title += (f'<div class="row" style="margin:-4px 0 8px">'
+                      f'{h.select(options, self.compare_split, change=self.c("compare_split"), label="Rows")}</div>')
+        split = self.compare_split
+        try:
+            d = (dcmp.compare_split(pa, pb, split) if split else dcmp.compare(a.path, pa, b.path, pb, rows=False))
+        except ValueError as ex:
+            return title + h.banner(str(ex), "warn")
         common = list(d["mappings"])
         parts = [title, self._tabs(common, {})]
-        overlap = self._overlap(a, b)
+        overlap = None if split else self._overlap(a, b)
         if self.tab == TAB_INSTANCES:
-            items = [("rows A", f"{pa['rows']:,}", ""), ("rows B", f"{pb['rows']:,}", ""),
-                     ("difference", f"{pb['rows'] - pa['rows']:+,}", "B minus A")]
+            items = [("rows A", f"{d['rows_a']:,}", ""), ("rows B", f"{d['rows_b']:,}", ""),
+                     ("difference", f"{d['rows_b'] - d['rows_a']:+,}", "B minus A")]
             summary = self._kpis(items)
             if d["same_content"]:
                 summary += h.banner("Same content: the two files hold the same rows.", "ok")
@@ -499,11 +518,16 @@ class DatasetsView(View):
             for key, label, one in (("sources", "Sources", "source"), ("splits", "Splits", "split")):
                 if d.get(key):
                     parts.append(self._dist_card(label, one, d[key], f"cmp-{key}"))
-            parts.append(self._overlap_card(overlap))
+            if overlap is not None:
+                parts.append(self._overlap_card(overlap))
+            else:
+                parts.append(h.status_line(f"Rows of split {split} only. The rows shared by id are compared "
+                                           f"on every row: choose Every row for them.", "neutral"))
         else:
             name = self.tab
             parts.append(self._dist_card(f"Classes of {name}", "class", d["mappings"][name], f"cmp-{name}"))
-            parts.append(self._changes_card(name, overlap))
+            if overlap is not None:
+                parts.append(self._changes_card(name, overlap))
         return "".join(parts)
 
     def _dist_card(self, title, one, d, key) -> str:
@@ -613,6 +637,9 @@ class DatasetsView(View):
         if value and self.selected:
             self.on_compare(a=self.selected, b=value)
 
+    def on_compare_split(self, value: str = "", **_):
+        self.compare_split = value or ""
+
     def on_uncompare(self, **_):
         self.compare_with = ""
 
@@ -695,14 +722,19 @@ def _columns_form(columns: dict) -> str:
     fields = "".join(h.text_input(columns.get(key, ""), name=key, label=label, mono=True, width="180px")
                      for key, label in ROLE_LABELS)
     mappings = "\n".join(columns.get(dcfg.ROLE_MAPPINGS) or [])
+    groups = "\n".join(columns.get(dcfg.ROLE_GROUPS) or [])
     return (f'<div class="row">{fields}</div>'
             f'<label class="ds-fld" style="margin-top:6px"><span class="muted small">Mappings: the label columns, one per line</span>'
-            f'{h.textarea(mappings, name=dcfg.ROLE_MAPPINGS, rows=3)}</label>')
+            f'{h.textarea(mappings, name=dcfg.ROLE_MAPPINGS, rows=3)}</label>'
+            f'<label class="ds-fld" style="margin-top:6px"><span class="muted small">Groups: columns whose rows must stay '
+            f'in one split (an image id, a sequence id), one per line -- a value found in two splits is reported as a leak</span>'
+            f'{h.textarea(groups, name=dcfg.ROLE_GROUPS, rows=2)}</label>')
 
 
 def _columns_from_form(args: dict) -> dict:
     out = {key: str(args.get(key) or "").strip() for key in dcfg.SINGLE_ROLES}
-    out[dcfg.ROLE_MAPPINGS] = [line.strip() for line in str(args.get(dcfg.ROLE_MAPPINGS) or "").splitlines() if line.strip()]
+    for key in (dcfg.ROLE_MAPPINGS, dcfg.ROLE_GROUPS):
+        out[key] = [line.strip() for line in str(args.get(key) or "").splitlines() if line.strip()]
     return out
 
 

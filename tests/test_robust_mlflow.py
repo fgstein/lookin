@@ -223,3 +223,25 @@ def test_runs_fetched_under_a_filter_that_changed_meanwhile_are_dropped(hub, mon
     monkeypatch.setattr(mlflow_cache, "save_listing", lambda *a: None)
     hub._fetch_worker(server, runs_only=True)
     assert [r.run_id for r in server.runs] == []
+
+
+def test_a_run_outside_the_listing_is_fetched_by_id_before_adding(hub, monkeypatch):
+    """A saved selection can name a run the listing does not hold (an old
+    run, an experiment not shown): it is fetched by id, and a run that
+    cannot be fetched is remembered as such rather than asked for forever."""
+    server = hub.servers[URI]
+    monkeypatch.setattr(mlf, "list_csv_and_npz_artifacts", lambda uri, run_id: ([], []))
+    monkeypatch.setattr(mlf, "get_run", lambda uri, run_id: (
+        mlf.Run(run_id=run_id, run_name="old ref", status="FINISHED", start_time=None) if run_id == "old" else (_ for _ in ()).throw(
+            mlf.MlflowError("RESOURCE_DOES_NOT_EXIST"))))
+    for run_id in ("old", "gone"):
+        assert server.needs_run(run_id)
+        done = []
+        hub.prepare_run(server, run_id, then=lambda: done.append(1))
+        for _ in range(200):
+            if done:
+                break
+            time.sleep(0.01)
+        assert done and not server.needs_run(run_id)
+    assert server.run_by_id("old").run_name == "old ref"
+    assert server.run_by_id("gone") is None and "RESOURCE_DOES_NOT_EXIST" in server.run_errors["gone"]

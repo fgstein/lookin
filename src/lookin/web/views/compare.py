@@ -27,6 +27,7 @@ from lookin.core.chart_style import diverging_color
 from lookin.web import html as h
 from lookin.web.views.base import RebuildView
 from lookin.web.views.carousel import CarouselDialog
+from lookin.web.views.compare_many import ManyCompare
 from lookin.web.views.common import (
     matrix_cell_size, matrix_label_chars, matrix_text_size, short_column_labels, status_line,
 )
@@ -50,6 +51,11 @@ COMPARE_FOCUS_CRITERIA = (
     (cf.FOCUS_LARGEST_SUPPORT, "Largest support"),
     (cf.FOCUS_MANUAL, "Hand-picked"),
 )
+
+# The tab's two modes: keys compared in code and stored in snapshots.
+MODE_TWO = "two"
+MODE_MANY = "many"
+MODES = ((MODE_TWO, "Two experiments"), (MODE_MANY, "Several experiments"))
 
 # Rows of the most-changed-cells table.
 CHANGED_CELLS_SHOWN = 15
@@ -181,6 +187,8 @@ class CompareView(RebuildView):
         self._flow_cache: dict = {}        # (cell, mode) -> what the provenance panel draws
         self.showing_results = False       # False: the placeholder instead of the results
         self.compare_error = ""
+        self.mode = MODE_TWO
+        self.many = ManyCompare(self)      # the "Several experiments" mode (web/views/compare_many.py)
 
     # ---- experiment pickers ---------------------------------------------
 
@@ -229,8 +237,11 @@ class CompareView(RebuildView):
         self.dirty = True
         self._sync_pair()
         self.stale_text = STALE_DATA
+        self.many.on_data_change()
 
     def can_update(self) -> bool:
+        if self.mode == MODE_MANY:
+            return self.many.diff is not None and self.many.can_compare()
         return self._diff is not None and self._pair_is_valid()
 
     def stale_html(self) -> str:
@@ -245,6 +256,9 @@ class CompareView(RebuildView):
                         actions=h.button("Update now", act_attr=self.a("update"), icon_name="refresh", small=True))
 
     def on_update(self, **_):
+        if self.mode == MODE_MANY:
+            self.on_many_compare()
+            return
         self.on_compare()
 
     def on_compare(self, **_):
@@ -254,7 +268,10 @@ class CompareView(RebuildView):
         self.rebuild(self._compare_now)
 
     def recompute_after_restore(self) -> None:
-        if self._pair_is_valid():
+        if self.mode == MODE_MANY:
+            if self.many.can_compare():
+                self.on_many_compare()
+        elif self._pair_is_valid():
             self.on_compare()
 
     def _compare_now(self) -> None:
@@ -384,8 +401,52 @@ class CompareView(RebuildView):
 
     def render(self) -> str:
         self._sync_pair()
-        return (f'<div class="stack cmp">{self.stale_html()}{self._head_html()}'
+        switch = (f'<div class="row">{h.segmented(MODES, self.mode, act_for=lambda k: self.a("mode", value=k), label="Compare")}'
+                  f'</div>')
+        if self.mode == MODE_MANY:
+            stale = self.many.stale_html() or (super().stale_html() if self.running or self.cancelled else "")
+            return f'<div class="stack cmp">{switch}{stale}{self.many.render()}</div>'
+        return (f'<div class="stack cmp">{switch}{self.stale_html()}{self._head_html()}'
                 f'{self._results_html()}</div>')
+
+    # ---- "Several experiments" (web/views/compare_many.py) -------------------
+
+    def on_mode(self, value: str = "", **_):
+        if value in dict(MODES) and value != self.mode:
+            self.mode = value
+            self.refresh()
+
+    def on_many_check(self, name: str = "", value=False, **_):
+        if name in self.state.experiments:
+            self.many.check(name, bool(value))
+            self.refresh()
+
+    def on_many_baseline(self, value: str = "", **_):
+        self.many.set_baseline(value)
+        self.many._mark_if_changed()
+        self.refresh()
+
+    def on_many_all(self, value=True, **_):
+        self.many.pick_all(value in (True, "true", "1", 1))
+        self.refresh()
+
+    def on_many_compare(self, **_):
+        if not self.many.can_compare():
+            return
+        self.progress_text = "Comparing..."
+        self.rebuild(self.many.compute)
+
+    def on_many_group(self, group: str = "", **_):
+        self.many.open_group(group)
+
+    def on_many_pattern(self, pattern: str = "", **_):
+        self.many.open_pattern(pattern)
+
+    def on_many_only(self, index=0, right=True, **_):
+        self.many.open_only(int(index), right in (True, "true", "1", 1))
+
+    def on_many_shared(self, i=0, j=0, **_):
+        self.many.open_shared(int(i), int(j))
 
     def _head_html(self) -> str:
         names = list(self.state.experiments)
@@ -835,6 +896,7 @@ class CompareView(RebuildView):
                 if self._diff.candidate == old_name:
                     self._diff.candidate = new_name
         self._sync_pair()
+        self.many.rename_experiment(old_name, new_name)
         self.refresh()
 
     # ---- snapshots (see core/view_state.py) ---------------------------------------------
@@ -845,7 +907,9 @@ class CompareView(RebuildView):
                 "cell_true": self.selected_cell[0] if self.selected_cell else "",
                 "cell_predicted": self.selected_cell[1] if self.selected_cell else "",
                 "flow": self.flow_mode,
-                "focus": self.class_focus.view_state()}
+                "focus": self.class_focus.view_state(),
+                "mode": self.mode,
+                "many": self.many.view_state()}
 
     def restore_view_state(self, state: dict) -> list:
         """Put the pair back, but do not compare (recompute_after_restore
@@ -874,6 +938,9 @@ class CompareView(RebuildView):
         self.class_focus.restore_view_state(state.get("focus"))
         if self._diff is not None:
             self._resolve_focus()
+        self.mode = MODE_MANY if state.get("mode") == MODE_MANY else MODE_TWO
+        if isinstance(state.get("many"), dict):
+            warnings += self.many.restore_view_state(state["many"])
         self._sync_pair()
         self.refresh()
         return warnings

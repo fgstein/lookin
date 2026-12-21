@@ -48,10 +48,12 @@ label, metadata columns) plus the experiments (model runs, each a results CSV of
 evaluated on it. Workspaces sit in named groups on Lookin's Home page.
 
 Typical reading: list_workspaces, then get_metrics on a workspace to compare its experiments, then
-drill down with get_per_class, get_confusions, get_slices, get_calibration, compare_experiments,
+drill down with get_per_class, get_confusions, get_slices, get_calibration, compare_experiments
+(two experiments), compare_several_experiments (up to 8: what they share, where they part),
 get_examples or find_cleaning_candidates. plot_chart and make_mosaic return pictures; generate_report
 writes a whole report. Typical building: create_workspace (with its dataset), then add_experiment
-(a local results CSV) or search_mlflow_runs + add_mlflow_run.
+(a local results CSV) or search_mlflow_runs + add_mlflow_run; add_run_selection adds a selection of runs
+the user saved (list_run_selections).
 
 Decision rule: tune_decision_rule finds one bias per class to add to an experiment's log-scores
 before the argmax (favouring rare classes while every crop keeps exactly one class), fitted on the
@@ -100,7 +102,9 @@ Class labels, column names and ids are case-sensitive and used exactly as Lookin
 """
 
 WorkspaceId = Annotated[str, Field(description="Workspace id (e.g. 'lkw-3kq9xd') or exact workspace name.")]
-ExperimentName = Annotated[str, Field(description="Experiment name, as listed by get_workspace or get_metrics.")]
+ExperimentName = Annotated[str, Field(description=(
+    "Experiment name, as listed by get_workspace or get_metrics -- or the MLflow run id it comes from, or a "
+    "prefix of its name, when either names exactly one experiment."))]
 Experiments = Annotated[list[str] | None, Field(
     description="Experiment names to include. Omit for every experiment of the workspace.")]
 Top = Annotated[int, Field(description="Maximum number of rows to return.", ge=1, le=agent_tools.MAX_TOP)]
@@ -142,8 +146,13 @@ def _call(tool, *args, **kwargs):
 
     from lookin.core.mlflow_client import MlflowError
 
+    from lookin.core.file_cache import borrowing
+
     try:
-        return tool(*args, **kwargs)
+        # An agent reads through the file cache without filling it: the
+        # files kept are those of the people using the interface.
+        with borrowing():
+            return tool(*args, **kwargs)
     except (ValueError, KeyError, MlflowError, OSError) as ex:
         raise ToolError(str(ex)) from ex
 
@@ -163,6 +172,10 @@ def _run_picture(tool, *args, **kwargs) -> list:
 
     answer, png = _call(tool, *args, **kwargs)
     return [_json(answer), Image(data=png, format="png")]
+
+
+def _refuse(message: str):
+    raise ValueError(message)
 
 
 def _no_save_in_read_only(save_to: str) -> None:
@@ -209,7 +222,9 @@ def get_metrics(workspace_id: WorkspaceId, experiments: Experiments = None,
     balanced accuracy, macro and weighted F1, MCC, Cohen's kappa, ROC AUC, average precision and
     F1-max (each macro and weighted), log loss, Brier score, ECE and MCE. F1-max is the best F1 a
     per-class threshold on that class's own score could reach (one-vs-rest), whereas F1 is measured
-    on the argmax prediction. Use it to find the best experiment.
+    on the argmax prediction. Use it to find the best experiment. Each row also carries crop_set,
+    "<crops>:<hash>" of the crops it is scored on: two experiments with the same crop_set -- in this
+    workspace or another -- are scored on exactly the same crops, so comparing their numbers is fair.
     The first call on a workspace loads its CSVs and can take a while."""
     return _run(agent_tools.get_metrics, workspace_id, experiments, decision_rules)
 
@@ -247,7 +262,8 @@ def get_confusions(workspace_id: WorkspaceId, experiment: OneOrMany = "", experi
 def compare_experiments(
     workspace_id: WorkspaceId,
     baseline: Annotated[str, Field(description="Name of the reference experiment.")],
-    candidate: Annotated[str, Field(description="Name of the experiment compared against the baseline.")],
+    candidate: Annotated[str, Field(description=(
+        "Name of the experiment compared against the baseline. Leave empty and use `candidates` for several."))] = "",
     top: Top = agent_tools.DEFAULT_TOP,
     offset: Offset = 0,
     where: Where = "",
@@ -257,6 +273,12 @@ def compare_experiments(
     cluster_column: Annotated[str, Field(description=(
         "Optional dataset column whose rows are not independent (an image, a sequence, a site): resample whole "
         "groups of it, which widens the intervals honestly."))] = "",
+    candidates: Annotated[list[str] | None, Field(description=(
+        "Several experiments to compare with the baseline at once (up to 7): every one is scored on the same "
+        "resampled crops, so their intervals can be compared with each other -- separate calls cannot. Returns, "
+        "per candidate and metric, the change with its 95% interval and p_not_positive, the share of resamples "
+        "where each experiment (baseline included) has the best macro F1, and the noise floor once. Takes "
+        "where, resamples and cluster_column; the per-class and crop details need one candidate."))] = None,
     sort: Annotated[str, Field(description=(
         "Order of per_class_change: churn (fixes + regressions, default: a class with 50 fixed and 50 broken "
         "has net 0 but changed most), net (|fixes - regressions|), regressions or fixes."))] = "churn",
@@ -272,8 +294,39 @@ def compare_experiments(
     noise_floor (the spread of each metric across the runs of an experiment group holding either one, when
     such repeated runs exist); and a verdict: within_sampling_noise, resolved_sampling_only,
     below_noise_floor or resolved (verdict_means explains it). `where` restricts to a subset of crops."""
+    if candidates:
+        return _run(agent_tools.compare_candidates, workspace_id, baseline, candidates=list(candidates), where=where,
+                    resamples=resamples, cluster_column=cluster_column)
+    if not candidate:
+        return _run(_refuse, "Give a candidate, or several with `candidates`.")
     return _run(agent_tools.compare_experiments_detailed, workspace_id, baseline, candidate, top, offset, where,
                 significance, resamples, cluster_column, sort)
+
+
+def compare_several_experiments(
+    workspace_id: WorkspaceId,
+    experiments: Annotated[list[str] | None, Field(description=(
+        "2 to 8 experiment names, in the order the patterns are written. Omit for the workspace's first 8."))] = None,
+    crops: Annotated[str, Field(description=(
+        "Optional: also list the crops of one group -- all_right, mixed, all_wrong_same (every experiment wrong "
+        "and all predicting the same class: the likeliest labelling errors), all_wrong_split -- or of one "
+        "pattern such as '101' (one character per experiment, 1 = right). Most confident first."))] = "",
+    top: Top = agent_tools.DEFAULT_TOP,
+    offset: Offset = 0,
+    baseline: Annotated[str, Field(description=(
+        "Optional: one of the experiments to measure the others against, all on the same resampled crops "
+        "(as compare_experiments with candidates): adds against_baseline."))] = "",
+    resamples: Annotated[int, Field(description="With baseline: bootstrap resamples.", ge=20, le=5000)] = 200,
+) -> str:
+    """Compare 2 to 8 experiments of a workspace crop by crop, on the crops they all cover: what they have in
+    common and where they part. Returns the four groups (right in all; right in some; wrong in all, same
+    class; wrong in all, different classes), per experiment its accuracy and the crops only it gets right
+    (what it brings) and only it gets wrong (what it costs), the share at least one gets right (the ceiling
+    of a perfect pick among them) beside the plurality vote, the most frequent patterns (one character per
+    experiment, 1 = right: an UpSet plot as data), the shared errors of every pair, and the classes they all
+    get wrong most often. For two experiments, compare_experiments says more (intervals, a verdict)."""
+    return _run(agent_tools.compare_several_experiments, workspace_id, experiments=experiments, crops=crops,
+                top=top, offset=offset, baseline=baseline, resamples=resamples)
 
 
 def get_slices(
@@ -515,6 +568,26 @@ def get_mlflow_run_links(
     each with a link), and the link that offers to put the run in a new workspace. The MLflow run id is
     the only link between the two tools: no tag is needed."""
     return _run(agent_tools.get_mlflow_run_links, run_ids)
+
+
+def get_run_config(
+    run_ids: Annotated[list[str], Field(description="MLflow run ids (one or several).")],
+    server: Annotated[str | None, Field(description="Tracking URI; omit when one server is configured.")] = None,
+    params_matching: Annotated[list[str] | None, Field(description=(
+        "Return the params whose name contains one of these (case ignored). Omit for the params about data: "
+        "csv, dataset, data, label, split, class."))] = None,
+    checkpoints: Annotated[bool, Field(description=(
+        "Also look for checkpoint files among the run's artifacts (.ckpt, .pt, .pth, .safetensors, .onnx) -- a "
+        "walk of its artifact tree, slower on large runs."))] = True,
+) -> str:
+    """What one or several MLflow runs were trained or evaluated on, from MLflow itself (the authority, not a
+    config file on disk): the dataset CSV the run recorded (in the param the Home page reads it from) and, when
+    that file is in the shared dataset folders, its content hash and rows; the params about data and labels;
+    the results CSVs and .npz it logged; its checkpoint artifacts and has_checkpoint; where TrainHub shows it.
+    With several runs, runs_by_dataset groups the runs that used the same dataset file -- "do these two runs
+    have the same test data?"."""
+    return _run(agent_tools.get_run_config, run_ids, server=server, params_matching=params_matching,
+                checkpoints=checkpoints)
 
 
 def list_mlflow_run_files(
@@ -870,6 +943,25 @@ def add_mlflow_run(
     return _run(actions.add_mlflow_run, workspace_id, run_id, server, csv_path, name, download, group)
 
 
+def list_run_selections() -> str:
+    """The MLflow run selections the user saved under a name in Lookin's runs dialog -- typically reference
+    runs added to many workspaces: each with its runs (server, run id, CSV when only one of the run's CSVs
+    is meant). add_run_selection adds one to a workspace."""
+    return _run(agent_tools.list_run_selections)
+
+
+def add_run_selection(
+    workspace_id: WorkspaceId,
+    selection: Annotated[str, Field(description="A saved selection's name, as list_run_selections gives it.")],
+    download: Annotated[bool, Field(description="Fetch the files now.")] = True,
+    group: Annotated[str, Field(description=(
+        "Optional experiment group to put them in: an existing group's id or name, or a new name."))] = "",
+) -> str:
+    """Add every run of a saved selection to a workspace, as add_mlflow_run does for each. A run that cannot
+    be added (several CSVs and none chosen, another dataset) is listed under problems; the others are added."""
+    return _run(actions.add_run_selection, workspace_id, selection=selection, download=download, group=group)
+
+
 def remove_experiment(workspace_id: WorkspaceId, name: ExperimentName) -> str:
     """Take an experiment out of a workspace. Its files are not deleted."""
     return _run(actions.remove_experiment, workspace_id, name)
@@ -1145,11 +1237,22 @@ DatasetName = Annotated[str, Field(description=(
 
 # ---- datasets: the shared folders ---------------------------------------------
 
-def list_datasets() -> str:
-    """List every dataset CSV of the shared dataset folders (independently of any workspace): name,
-    path, the main dataset it is derived from (if any), whether an MLflow run is linked to it, and --
-    when its statistics are already computed -- rows, classes and health (ok / warning / error)."""
-    return _run(dataset_tools.list_datasets)
+def list_datasets(
+    contains: Annotated[str, Field(description="Only datasets whose path contains this text (case ignored).")] = "",
+    group: Annotated[str, Field(description=(
+        "Only datasets in this folder (a 'groups' value of an earlier answer) or below it."))] = "",
+    health: Annotated[str, Field(description=(
+        "Only datasets whose computed statistics have this health: ok, warning or error."))] = "",
+    limit: Annotated[int, Field(description="Datasets per answer.", ge=1, le=500)] = dataset_tools.LIST_DEFAULT_LIMIT,
+    offset: Offset = 0,
+) -> str:
+    """List the dataset CSVs of the shared dataset folders (independently of any workspace): name,
+    path, folder (group), modification time, the main dataset it is derived from (if any), whether an
+    MLflow run is linked to it, and -- when its statistics are already computed -- rows, classes and
+    health (ok / warning / error). There can be hundreds: narrow with contains or group (an unfiltered
+    answer lists the folders under "groups") and page with offset / next_offset."""
+    return _run(dataset_tools.list_datasets, contains=contains, group=group, health=health, limit=limit,
+                offset=offset)
 
 
 def get_dataset(dataset: DatasetName) -> str:
@@ -1177,21 +1280,41 @@ def get_dataset_stats(
     labellings of the same rows, not every row labelled in each); per mapping: class balance (count,
     max/min ratio, normalized entropy, rare classes, largest and smallest classes) and the class x
     source and class x split tables. For the rows themselves: the distribution of the source and
-    split columns, every other column, and the checks (duplicate ids, rows, images). The first call
-    on a dataset reads the whole CSV."""
-    return _run(dataset_tools.get_dataset_stats, dataset, mapping, sections, top)
+    split columns, source_by_split (which sources each split's rows come from), every other column, the
+    checks (duplicate ids, rows, images; split_leakage for the group columns of the settings) and leakage
+    (its details). Every answer carries `file` -- path, modification time, size, content hash, rows -- and
+    warns when the file was rewritten recently or since Lookin last read it. The first call on a dataset
+    reads the whole CSV."""
+    return _run(dataset_tools.get_dataset_stats, dataset, mapping=mapping, sections=sections, top=top)
 
 
 def compare_datasets(
     dataset_a: Annotated[str, Field(description="The reference dataset (same naming as get_dataset).")],
     dataset_b: Annotated[str, Field(description="The dataset compared against it.")],
     top: Top = agent_tools.DEFAULT_TOP,
+    split: Annotated[str, Field(description=(
+        "Optional: compare the rows of this split only (e.g. 'test'), in both files -- a change confined to the "
+        "test rows is diluted in the whole files' shares. Leaves out the rows shared by id."))] = "",
 ) -> str:
     """Compare two datasets: row counts; sources and splits; for every mapping both have, the classes
     only one of them has, the Jensen-Shannon divergence of the class distributions and the largest
     changes of share; and through their id columns how many rows they share and, per mapping, which
-    labels changed on the shared rows."""
-    return _run(dataset_tools.compare_datasets, dataset_a, dataset_b, top)
+    labels changed on the shared rows. With split, sources and classes of that split's rows only."""
+    return _run(dataset_tools.compare_datasets, dataset_a, dataset_b, top=top, split=split)
+
+
+def check_split_leakage(
+    dataset: DatasetName,
+    group_columns: Annotated[list[str] | None, Field(description=(
+        "Columns whose rows must all sit in one split: the source image of a crop, a sequence, an object id. "
+        "Omit for the group columns set in the Datasets settings."))] = None,
+    examples: Annotated[int, Field(description="Example values per column, most rows first.", ge=1, le=50)] = 5,
+) -> str:
+    """Leakage across splits: for each group column, how many of its values have rows in two splits or more
+    (crops of one image both in train and in test, ...), the rows they hold, the count for each pair of
+    splits, and examples with their rows per split. A leak makes the test score partly a memory score.
+    The group columns set in the settings are also checked by find_dataset_issues (code split_leakage)."""
+    return _run(dataset_tools.check_split_leakage, dataset, group_columns=group_columns, examples=examples)
 
 
 def find_dataset_issues(
@@ -1462,18 +1585,19 @@ def write_note(
 
 READ_TOOLS = (
     list_workspaces, get_workspace, get_dataset_summary, get_column_stats, get_metrics, get_per_class,
-    get_confusions, compare_experiments, get_slices, get_calibration, get_confidence, tune_decision_rule,
+    get_confusions, compare_experiments, compare_several_experiments, get_slices, get_calibration, get_confidence, tune_decision_rule,
     get_examples,
-    find_cleaning_candidates, find_similar, get_review, get_snapshot, search_mlflow_runs, list_mlflow_run_files,
+    find_cleaning_candidates, find_similar, get_review, get_snapshot, search_mlflow_runs, list_mlflow_run_files, get_run_config,
     get_mlflow_run_links, plot_chart, make_mosaic, get_notes,
     compare_embedding_spaces, find_neighbours_across, plot_embedding_comparison, get_class_separability,
     list_saved_views,
     list_datasets, get_dataset, get_dataset_stats, compare_datasets, find_dataset_issues, get_dataset_rows,
-    evaluate, get_metric_uncertainty, list_notes, read_note, check_scope_export,
+    check_split_leakage,
+    evaluate, get_metric_uncertainty, list_notes, read_note, check_scope_export, list_run_selections,
 )
 WRITE_TOOLS = (
     generate_report, create_workspace, update_workspace, duplicate_workspace, delete_workspace, rename_group,
-    add_experiment, add_mlflow_run, remove_experiment, rename_experiment, set_experiment_color,
+    add_experiment, add_mlflow_run, add_run_selection, remove_experiment, rename_experiment, set_experiment_color,
     apply_decision_rule, revert_decision_rule,
     create_experiment_group, set_experiment_group, rename_experiment_group, set_experiment_group_color,
     delete_experiment_group, show_experiment_groups, group_experiments_by_run,
@@ -1486,8 +1610,8 @@ WRITE_TOOLS = (
 TOOLS = READ_TOOLS + WRITE_TOOLS
 DESTRUCTIVE_TOOLS = (delete_workspace, delete_snapshot, remove_experiment, undo_review_batch, delete_saved_view)
 # The tools that reach outside Lookin, to the MLflow and TrainHub servers the user configured.
-OPEN_WORLD_TOOLS = (search_mlflow_runs, list_mlflow_run_files, get_mlflow_run_links, add_mlflow_run,
-                    download_workspace)
+OPEN_WORLD_TOOLS = (search_mlflow_runs, list_mlflow_run_files, get_run_config, get_mlflow_run_links, add_mlflow_run,
+                    add_run_selection, download_workspace)
 
 
 def build_server(read_only: bool = False):

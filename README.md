@@ -503,6 +503,27 @@ on Home, or the chips in the top bar) is where one is exported, imported,
 renamed and its snapshots managed. Workspaces used to be called
 *bundles*; existing ones load as they are.
 
+Going back to a workspace does not read its files again: the dataset and
+results CSVs and the embeddings files read last stay in memory, for the
+whole server (every tab, every person), up to a budget -- the MCP endpoint
+uses what is there but never adds to it, so an agent cannot push out the
+files of the workspaces people keep going back to. The budget is
+10 GB by default, or a quarter of the machine's memory if that is less. The
+*RAM · Disk* chip in Home's top bar shows what it holds, changes the budget (kept in
+`home_view.json` as `file_cache_mb`; 0 turns it off) and empties it;
+`lookin web --cache-mb 4000` sets it for one run. A file changed on disk is
+always read again.
+
+The files downloaded from MLflow (`~/.cache/lookin/mlflow_artifacts/`) may
+take 40 GB of disk by default. The same chip changes it (kept as
+`download_cache_gb`; `lookin web --download-cache-gb 50` for one run):
+past it, whole runs are deleted, the least recently used first, and
+downloaded again the next time a workspace needs them -- which takes their
+server being reachable. A run of a workspace open in a tab, or being
+downloaded, is never deleted, so the cache can stay over its limit until
+it is closed. The MCP endpoint's downloads delete nothing: the next
+download from the page, or the next start, brings the cache back under.
+
 **Duplicate...** in a workspace's menu on Home copies it -- dataset,
 experiments and snapshots -- under a new id, right below the original;
 changing one never changes the other.
@@ -656,23 +677,26 @@ The model needs to support tool calling (and images, for the pictures).
 | `get_metrics` | the summary metrics of each experiment of a workspace |
 | `get_per_class` | per-class precision, recall, F1, AUC... worst classes first |
 | `get_confusions` | the most frequent (true -> predicted) mistakes |
-| `compare_experiments` | crops fixed and broken by a candidate, per-class changes |
+| `compare_experiments` | crops fixed and broken by a candidate, per-class changes; or several candidates against one baseline, on shared bootstrap draws |
+| `compare_several_experiments` | 2 to 8 experiments: crops right in all, wrong in all (the same way or not), right or wrong in one only, shared errors, the most frequent patterns |
 | `get_slices` | every experiment scored per slice of a metadata column, with intervals |
 | `get_calibration`, `get_confidence` | ECE, AURC, an operating point for a target accuracy, temperature; margin and entropy |
 | `get_examples` | individual crops, filtered by label, prediction or a query on the metadata |
 | `find_cleaning_candidates`, `find_similar` | the Cleaning tab's candidate search; nearest crops in embedding space |
 | `get_review`, `get_snapshot` | review versions and their counts; one saved view |
 | `search_mlflow_runs`, `list_mlflow_run_files` | runs on the configured MLflow servers; the CSVs a run logged |
+| `get_run_config` | for MLflow runs: the dataset CSV each recorded (and that file here, with its hash), the params about data and labels, results CSVs, checkpoints; which runs share a dataset |
 | `get_mlflow_run_links` | for MLflow run ids: the workspaces made from them, where TrainHub shows them, the link to a new workspace |
 | `get_notes` | the workspace's notes, as Markdown |
 | `compare_embedding_spaces`, `find_neighbours_across` | one model on several datasets: refused unless the prototypes match; how far apart the datasets sit (against the reference, or every pair), per class, the crops outside the reference; nearest crops in the other dataset |
 | `list_saved_views` | the views saved in the Embeddings and Compare embeddings tabs, and whether their data changed since |
 | `get_class_separability` | a linear probe on an experiment's embeddings: cross-validated accuracy beside the model's, the classes it separates worst |
-| `list_datasets` | every dataset CSV of the shared folders: derivatives, MLflow link, rows, classes, health |
+| `list_datasets` | the dataset CSVs of the shared folders, filtered by path, folder or health: derivatives, MLflow link, rows, classes, health |
 | `get_dataset` | one dataset's file, content hash, MLflow run (and how sure the link is), derivatives, workspaces |
 | `get_dataset_stats` | sources, splits, columns, checks; per mapping: class balance, class x source / split tables |
-| `compare_datasets` | two datasets: shared rows; per mapping, distribution changes, classes on one side only, changed labels |
+| `compare_datasets` | two datasets, or one split of each: shared rows; per mapping, distribution changes, classes on one side only, changed labels |
 | `find_dataset_issues` | the checks that failed, for one dataset or all of them |
+| `check_split_leakage` | values of group columns (a source image, a sequence) with rows in more than one split |
 | `get_dataset_rows` | a few rows of a dataset, filtered by label (in a mapping), source or split |
 
 **Pictures and files** -- `plot_chart` draws any chart of the tabs (per-class
@@ -686,7 +710,8 @@ writes the Metrics tab's HTML, PowerPoint or Markdown report.
 **Changing the library** -- `create_workspace` (the dataset's columns are
 guessed as on the Sources tab), `update_workspace` (and its Home group),
 `duplicate_workspace`, `delete_workspace`, `rename_group`; `add_experiment`
-(a local results CSV), `add_mlflow_run`, `download_workspace`,
+(a local results CSV), `add_mlflow_run`, `add_run_selection` (a selection of
+runs saved in the runs dialog; `list_run_selections` lists them), `download_workspace`,
 `remove_experiment`, `rename_experiment`, `set_experiment_color`;
 `set_dataset_filter` (the Filter tab); `create_snapshot`, `update_snapshot`,
 `delete_snapshot`; `export_workspace`, `import_workspace`;

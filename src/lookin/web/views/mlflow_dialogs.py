@@ -23,13 +23,13 @@ from lookin.core import workspace_sources as wss
 from lookin.core.home_config import METRIC_PREFIX, PARAM_PREFIX, column_label, column_value
 from lookin.web.home_model import (
     SELECTED_ALL, SELECTED_NONE, SELECTED_SOME, csv_key, csv_selected, parse_key, run_key, run_selection,
-    set_selected, unselect_run, workspace_color,
+    selection_keys, selection_runs, set_selected, unselect_run, workspace_color,
 )
 from lookin.core.mlflow_client import UNSUCCESSFUL_STATUSES
 from lookin.web import datasets as dsc
 from lookin.web import html as h
 from lookin.web.mlflow_hub import MlflowHub
-from lookin.web.views.base import ConfirmDialog, Dialog
+from lookin.web.views.base import ConfirmDialog, Dialog, PromptDialog
 from lookin.web.views.files import FileBrowserDialog, menu
 from lookin.web.views.media import crop_img
 
@@ -199,7 +199,9 @@ class RunsDialog(Dialog):
     def _facets(self) -> str:
         hub = self.hub
         cfg = hub.config
-        out = ['<div class="facets"><div class="facet-h first">Servers</div>']
+        out = ['<div class="facets"><div class="facet-h first">Saved selections</div>']
+        out.append(self._selections_html())
+        out.append('<div class="facet-h">Servers</div>')
         for server in hub.servers.values():
             color = {"ok": "var(--ok)", "down": "var(--err)", "loading": "var(--warn-dot)"}.get(server.status, "var(--ghost)")
             note = {"ok": "connected", "loading": "loading…", "down": "unreachable" + (" · cached listing" if server.offline else "")}.get(server.status, "")
@@ -257,6 +259,29 @@ class RunsDialog(Dialog):
             out.append(f'<div style="padding:2px 12px">{h.button(f"Unhide all {n_hidden}", act_attr=self.a("unhide_all"), small=True)}</div>')
         out.append("</div>")
         return "".join(out)
+
+    def _selections_html(self) -> str:
+        """The runs saved under a name (HomeConfig.selections): a click
+        selects them all, whether the table lists them or not."""
+        rows = []
+        for sel in self.hub.config.selections:
+            n = len(sel["runs"])
+            names = "\n".join(r["name"] or r["run_id"] for r in sel["runs"])
+            rows.append(f'<div class="row-nw" style="padding:0 6px 0 12px;min-height:24px">'
+                        f'<button type="button" class="btn-link ell grow" style="border:0;background:none;padding:0;font:inherit;text-align:left;cursor:pointer;min-width:0"'
+                        f'{self.a("use_selection", name=sel["name"])} title="Select these {n} run(s):{chr(10)}{h.e(names)}">{h.e(sel["name"])}</button>'
+                        f'<span class="mono small muted">{n}</span>'
+                        + menu([("Rename…", self.a("rename_selection", name=sel["name"]), "edit", False),
+                                ("Save the current selection here", self.a("overwrite_selection", name=sel["name"]), "save", False),
+                                ("Delete", self.a("delete_selection", name=sel["name"]), "trash", True)],
+                               title="Selection actions")
+                        + '</div>')
+        if not rows:
+            rows.append('<div class="small muted" style="padding:0 12px">None yet: tick runs, then save them '
+                        'here to pick them again in one click.</div>')
+        rows.append(f'<div style="padding:4px 12px">'
+                    f'{h.button("Save the selection…", act_attr=self.a("save_selection"), small=True, icon_name="save", disabled=not self.selected, title="Keep the ticked runs under a name, in your own settings")}</div>')
+        return "".join(rows)
 
     def _run_row(self, server, run, by_run, columns) -> str:
         key = run_key(server.uri, run.run_id)
@@ -477,6 +502,65 @@ class RunsDialog(Dialog):
         self.selected.clear()
         self.refresh()
 
+    # ---- actions: saved selections ----
+
+    def on_use_selection(self, name: str = "", **_):
+        sel = self.hub.config.selection(name)
+        if sel is None:
+            return
+        self.selected = set(selection_keys(sel))
+        if self.hub.config.grouping == eg.GROUPING_ONE and not self.group_name:
+            self.group_name = name
+        unlisted = sum(1 for r in sel["runs"]
+                       if (server := self.hub.servers.get(r["uri"])) is None or server.run_by_id(r["run_id"]) is None)
+        note = f" {unlisted} of them are not in the table; they are fetched when added." if unlisted else ""
+        self.s.toast(f"Selected {name} ({len(sel['runs'])} run(s)).{note}", "neutral")
+        self.refresh()
+
+    def on_save_selection(self, **_):
+        if not self.selected:
+            return
+        cfg = self.hub.config
+
+        def save(values):
+            name = (values.get("name") or "").strip()
+            if not name:
+                return "Give it a name."
+            if not cfg.save_selection(name, selection_runs(self.selected, self.hub.servers)):
+                return f"Could not save it: {cfg.error or 'see the server log'}."
+            self.s.toast(f"Saved {len(self.selected)} item(s) as {name}.", "ok")
+            self.refresh()
+            return None
+        existing = ", ".join(s["name"] for s in cfg.selections)
+        self.s.open_dialog(PromptDialog(
+            "Save the selection", [("name", "Name", "")], save,
+            note=("A name already used replaces that selection. " if existing else "")
+                 + "Kept in your own settings (home_view.json); on Home, a workspace's menu adds it in one click."))
+
+    def on_overwrite_selection(self, name: str = "", **_):
+        if not self.selected:
+            self.s.toast("Tick the runs to save first.", "warn")
+            return
+        if self.hub.config.save_selection(name, selection_runs(self.selected, self.hub.servers)):
+            self.s.toast(f"{name} now holds the {len(self.selected)} ticked item(s).", "ok")
+        self.refresh()
+
+    def on_rename_selection(self, name: str = "", **_):
+        cfg = self.hub.config
+
+        def save(values):
+            new = (values.get("name") or "").strip()
+            if not cfg.rename_selection(name, new):
+                return "That name is empty or already used."
+            self.refresh()
+            return None
+        self.s.open_dialog(PromptDialog("Rename the selection", [("name", "Name", name)], save))
+
+    def on_delete_selection(self, name: str = "", **_):
+        if self.hub.config.delete_selection(name):
+            self.s.toast(f"Deleted the selection {name} (its runs are untouched).", "neutral")
+        self.refresh()
+
     def on_toggle_run(self, key: str = "", **_):
         if key in self.expanded:
             self.expanded.discard(key)
@@ -550,7 +634,7 @@ class RunsDialog(Dialog):
             server = hub.servers.get(uri)
             if server is None:
                 continue
-            if server.needs_listing(run_id):
+            if server.needs_listing(run_id) or server.needs_run(run_id):
                 pending.append((server, run_id))
         if pending:
             self.s.toast(f"Listing the artifacts of {len(pending)} run(s)...", "neutral")
@@ -565,7 +649,7 @@ class RunsDialog(Dialog):
 
             for server, run_id in pending:
                 server.artifacts.pop(run_id, None)
-                hub.fetch_artifacts(server, run_id, then=one_done)
+                hub.prepare_run(server, run_id, then=one_done)
             return
         candidates, problems = [], []
         for key in keys:
@@ -573,6 +657,9 @@ class RunsDialog(Dialog):
             server = hub.servers.get(uri)
             run = server.run_by_id(run_id) if server else None
             if run is None:
+                if server is not None:
+                    why = server.run_errors.get(run_id) or "not found"
+                    problems.append(f"Run {run_id} on {server.name}: {why}")
                 continue
             entry = server.artifacts.get(run_id, {})
             if "error" in entry:
@@ -651,6 +738,9 @@ class RunsDialog(Dialog):
                 session.toast(f"Loaded {loaded} experiment(s) from MLflow"
                               + (f", grouped in {', '.join(g.name for g in made)}." if made else "."), "ok")
             session.push({"dirty": ["*"]})
+            # The tab is open on these runs (its paths protect them), and
+            # those that failed to load are kept too, for another try.
+            mlflow_cache.trim(keep={c.run.run_id for c in candidates})
 
         threading.Thread(target=work, daemon=True).start()
 
